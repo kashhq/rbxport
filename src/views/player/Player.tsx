@@ -128,7 +128,7 @@ import { type DeckLoopRange, useHotCues } from "./useHotCues";
 import { useCueWriter } from "./useCueWriter";
 import { CueColorMenu } from "./CueColorMenu";
 import styles from "./Player.module.css";
-import { usePublishPerformDeck } from "@/perform/deckState"; // FLX: controller LEDs
+import { usePublishPerformDeck, usePublishPerformLoop } from "@/perform/deckState"; // FLX: controller LEDs
 
 export interface PlayerProps {
   /** The row the browser has selected, or `null` when nothing is. */
@@ -1737,6 +1737,7 @@ export const Player = memo(function Player({
   const [loopBeats, setLoopBeats] = useState(4);
   /** A LOOP IN pressed and waiting for its OUT, in seconds. */
   const [loopIn, setLoopIn] = useState<number | null>(null);
+  usePublishPerformLoop(deck, { loop: playback.loop, pendingIn: loopIn !== null }); // FLX: controller loop buttons
   const activeLoop = playback.loop?.active ?? false;
   /**
    * The beat loop AU or a beat loop key last set. The length field is lit

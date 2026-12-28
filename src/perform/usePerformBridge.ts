@@ -6,7 +6,7 @@
  * Where each LED's state comes from:
  *
  * - CUE: `deck:tick`, as `usePlayback` reads it.
- * - hot cue slots, pad mode and SYNC: `deckState.ts`, which Player and App
+ * - hot cue slots, pad mode, SYNC and a waiting LOOP IN: `deckState.ts`, which Player and App
  *   publish to from their `FLX:` hook lines.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -15,7 +15,7 @@ import { getBackend } from "@/ipc/client";
 import { onPerformEvent, performLeds, performStatus } from "@/ipc/perform";
 import type { DeckId, DeckTick, Tick } from "@/ipc/types";
 import { runCommand } from "@/lib/commands";
-import { usePerformDeckState, type PerformDeckState } from "./deckState";
+import { performDeckState, usePerformDeckState, type PerformDeckState } from "./deckState";
 import { commandsFor, isPress } from "./mapping";
 import type { PerformDeckLeds, PerformEvent, PerformLeds } from "./types";
 
@@ -47,7 +47,7 @@ function nextEngine(previous: EngineDecks, tick: Tick): EngineDecks {
 }
 
 function deckLeds(ui: PerformDeckState, engine: EngineLeds): PerformDeckLeds {
-  return { hotCues: [...ui.hotCues], sync: ui.synced, padMode: ui.padMode, ...engine };
+  return { hotCues: [...ui.hotCues], sync: ui.synced, padMode: ui.padMode, loopPending: ui.loopPending, ...engine };
 }
 
 /** An event with its deck, amount and press left out: one warning covers all of them. */
@@ -74,7 +74,7 @@ function shapeOf(event: PerformEvent): string {
  * the same quiet no-op it is for a key.
  */
 export function routePerformEvent(event: PerformEvent, warned: Set<string>): void {
-  const commands = commandsFor(event);
+  const commands = commandsFor(event, performDeckState());
   if (commands.length === 0) {
     if (!isPress(event)) return;
     const shape = shapeOf(event);

@@ -21,11 +21,42 @@ use super::dto::{ButtonDto, GlobalButtonDto, PerformEventDto};
 /// The event the bridge listens to (`src/ipc/perform.ts`).
 pub const EVENT: &str = "perform:event";
 
-/// The TEMPO slider's range either side of centre: rekordbox's default ±6 %.
-/// The UI's own range setting (±6/10/16/WIDE) lives in the frontend and is
-/// not reachable from Rust today, so the slider always spans ±6 %; SHIFT+SYNC
-/// cycling the range in the UI does not widen it here.
-pub const TEMPO_RANGE: f32 = 0.06;
+/// The TEMPO slider's range either side of centre, per deck, stepped by
+/// SHIFT + SYNC. The steps are the UI's own (`TEMPO_RANGES` in
+/// `src/lib/player.ts`), so the slider and the screen offer the same four.
+/// The one the screen shows is separate: it is view state private to
+/// `TempoSlider` and to `TempoField`, for the mouse alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TempoRange {
+    #[default]
+    Six,
+    Ten,
+    Sixteen,
+    /// Everything the engine plays, half speed to double, so its two halves
+    /// are not alike.
+    Wide,
+}
+
+impl TempoRange {
+    fn next(self) -> Self {
+        match self {
+            Self::Six => Self::Ten,
+            Self::Ten => Self::Sixteen,
+            Self::Sixteen => Self::Wide,
+            Self::Wide => Self::Six,
+        }
+    }
+
+    /// The change at the slow and the fast end, as fractions of the speed.
+    fn ends(self) -> (f32, f32) {
+        match self {
+            Self::Six => (0.06, 0.06),
+            Self::Ten => (0.10, 0.10),
+            Self::Sixteen => (0.16, 0.16),
+            Self::Wide => (0.5, 1.0),
+        }
+    }
+}
 
 /// Platter travel per jog tick, in track milliseconds: 720 ticks a turn at
 /// 33⅓ rpm is 1.8 s / 720 = 2.5 ms (flx4-midi §2.2, the Mixxx mapping's
@@ -193,6 +224,7 @@ pub struct DeckState {
     pub jog: Option<JogDrag>,
     pub bend: Option<Bend>,
     pub tempo: TempoPickup,
+    pub tempo_range: TempoRange,
     /// Last raw value per `DECK_CONTROLS` entry, to replay onto a new engine.
     controls: [Option<u16>; DECK_CONTROLS.len()],
     pub view: DeckView,
@@ -295,7 +327,7 @@ impl HostState {
                 if control == DeckControl::Tempo {
                     continue;
                 }
-                if let Some(op) = value.and_then(|value| deck_op(deck, control, value)) {
+                if let Some(op) = value.and_then(|value| deck_op(deck, control, value, state.tempo_range)) {
                     ops.push(op);
                 }
             }
@@ -325,7 +357,8 @@ impl HostState {
 
     /// The controller went away: end what a hand was doing, take the decks
     /// out of the headphones, and forget the hardware's positions (a new
-    /// connection dumps them again, flx4-midi §5.1).
+    /// connection dumps them again, flx4-midi §5.1). The tempo range stays: it
+    /// is a choice, not a position, and a replugged cable should not undo it.
     pub fn release(&mut self) -> Vec<FastOp> {
         let mut ops = Vec::new();
         for (deck, state) in Deck::ALL.into_iter().zip(&mut self.decks) {
@@ -338,7 +371,7 @@ impl HostState {
             if state.pfl {
                 ops.push(FastOp::Pfl { deck, on: false });
             }
-            *state = DeckState { view: state.view, ..DeckState::default() };
+            *state = DeckState { view: state.view, tempo_range: state.tempo_range, ..DeckState::default() };
         }
         self.globals = [None; GLOBAL_CONTROLS.len()];
         ops
@@ -362,14 +395,16 @@ fn unit(value: u16) -> f32 {
 
 /// The TEMPO slider as a speed ratio: 0x0000 is +range, centre is 1, 0x3FFF
 /// is just short of −range (flx4-midi §2.3: the raw value is inverted).
-pub fn tempo_ratio(value: u16) -> f32 {
+pub fn tempo_ratio(value: u16, range: TempoRange) -> f32 {
     let centre = f32::from(CENTRE);
-    1.0 + TEMPO_RANGE * (centre - f32::from(value.min(FULL_SCALE))) / centre
+    let at = (centre - f32::from(value.min(FULL_SCALE))) / centre;
+    let (down, up) = range.ends();
+    1.0 + at * if at < 0.0 { down } else { up }
 }
 
-fn deck_op(deck: Deck, control: DeckControl, value: u16) -> Option<FastOp> {
+fn deck_op(deck: Deck, control: DeckControl, value: u16, range: TempoRange) -> Option<FastOp> {
     Some(match control {
-        DeckControl::Tempo => FastOp::Tempo { deck, ratio: tempo_ratio(value) },
+        DeckControl::Tempo => FastOp::Tempo { deck, ratio: tempo_ratio(value, range) },
         // 0 to 2, unity at centre: the strip's trim is up to +6 dB.
         DeckControl::Trim => FastOp::Trim { deck, gain: unit(value) * 2.0 },
         DeckControl::EqHigh => FastOp::Band { deck, band: Band::High, position: unit(value) },
@@ -402,7 +437,7 @@ pub fn decide(event: Event, state: &mut HostState, now: Instant) -> Outcome {
             if let Some(slot) = index.and_then(|i| state_deck.controls.get_mut(i)) {
                 *slot = Some(value);
             }
-            match deck_op(deck, control, value) {
+            match deck_op(deck, control, value, state_deck.tempo_range) {
                 Some(FastOp::Tempo { ratio, .. }) if !pick_up(state_deck, deck, ratio) => Outcome::Ignore,
                 Some(op) => {
                     // The slider moved under a bend: the bend now returns here.
@@ -460,6 +495,16 @@ fn decide_button(state: &mut HostState, deck: Deck, button: Button, shift: bool,
             if pressed {
                 deck_state.pad_mode = Some(mode);
                 tracing::debug!(?deck, ?mode, "perform: pad mode");
+            }
+            Outcome::Ignore
+        }
+        // The slider's position now asks for another speed, so it waits to
+        // reach the deck's tempo again rather than jump the deck to it.
+        Button::Sync if shift => {
+            if pressed {
+                deck_state.tempo_range = deck_state.tempo_range.next();
+                deck_state.tempo = TempoPickup::Waiting;
+                tracing::debug!(?deck, range = ?deck_state.tempo_range, "perform: tempo range");
             }
             Outcome::Ignore
         }
@@ -663,9 +708,10 @@ mod tests {
 
     #[test]
     fn the_tempo_slider_spans_six_percent_inverted() {
-        assert_eq!(tempo_ratio(0), 1.06);
-        assert_eq!(tempo_ratio(0x2000), 1.0);
-        assert!(close(tempo_ratio(0x3FFF), 0.94), "{}", tempo_ratio(0x3FFF));
+        let six = |value| tempo_ratio(value, TempoRange::Six);
+        assert_eq!(six(0), 1.06);
+        assert_eq!(six(0x2000), 1.0);
+        assert!(close(six(0x3FFF), 0.94), "{}", six(0x3FFF));
         let mut state = loaded();
         state.decks[1].tempo = TempoPickup::Live;
         assert_eq!(
@@ -738,6 +784,9 @@ mod tests {
         let mut state = loaded();
         for (input, wire) in cases {
             for (shift, pressed) in [(false, true), (false, false), (true, true), (true, false)] {
+                if input == Button::Sync && shift {
+                    continue; // The tempo range, tested below.
+                }
                 assert_eq!(
                     run(&mut state, button(Deck::A, input, shift, pressed)),
                     Outcome::Slow(PerformEventDto::Button { deck: DeckDto::A, button: wire, shift, pressed }),
@@ -917,6 +966,42 @@ mod tests {
         assert!(close(ratio, 1.03), "{ratio}");
         assert_eq!(state.decks[0].tempo, TempoPickup::Live);
         assert_eq!(fast(&run(&mut state, deck14(Deck::A, DeckControl::Tempo, 0x2000))), FastOp::Tempo { deck: Deck::A, ratio: 1.0 });
+    }
+
+    #[test]
+    fn shift_sync_steps_one_deck_s_range_through_the_screen_s_four() {
+        let mut state = loaded();
+        let ends = |state: &HostState| {
+            let range = state.decks[0].tempo_range;
+            (tempo_ratio(0x3FFF, range), tempo_ratio(0x2000, range), tempo_ratio(0, range))
+        };
+        for (slow, fast) in [(0.94, 1.06), (0.90, 1.10), (0.84, 1.16), (0.50, 2.0), (0.94, 1.06)] {
+            let (low, centre, high) = ends(&state);
+            assert!(close(low, slow) && close(high, fast), "{low}..{high}, not {slow}..{fast}");
+            assert_eq!(centre, 1.0, "the middle is the track's own speed in every range");
+            assert_eq!(run(&mut state, button(Deck::A, Button::Sync, true, true)), Outcome::Ignore);
+            assert_eq!(run(&mut state, button(Deck::A, Button::Sync, true, false)), Outcome::Ignore);
+        }
+        assert_eq!(state.decks[1].tempo_range, TempoRange::Six, "the other deck keeps its own");
+        let chosen = state.decks[0].tempo_range;
+        state.release();
+        assert_eq!(state.decks[0].tempo_range, chosen, "a replugged cable keeps the range");
+    }
+
+    #[test]
+    fn a_new_range_never_jumps_the_deck() {
+        let mut state = loaded();
+        state.decks[0].tempo = TempoPickup::Live;
+        // Half way up at ±6 %: the deck is at +3 %.
+        assert_eq!(fast(&run(&mut state, deck14(Deck::A, DeckControl::Tempo, 0x1000))), FastOp::Tempo { deck: Deck::A, ratio: 1.03 });
+        state.decks[0].view.tempo = 1.03;
+        run(&mut state, button(Deck::A, Button::Sync, true, true));
+        // The same place is +5 % now: a nudge there must not reach the deck.
+        assert_eq!(run(&mut state, deck14(Deck::A, DeckControl::Tempo, 0x0FF0)), Outcome::Ignore);
+        assert_eq!(run(&mut state, deck14(Deck::A, DeckControl::Tempo, 0x1400)), Outcome::Ignore);
+        // Pulled back past +3 %, it has the deck again.
+        let FastOp::Tempo { ratio, .. } = fast(&run(&mut state, deck14(Deck::A, DeckControl::Tempo, 0x1A00))) else { panic!() };
+        assert!(close(ratio, 1.018_75), "{ratio}");
     }
 
     #[test]

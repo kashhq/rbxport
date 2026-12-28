@@ -1,31 +1,35 @@
 /**
  * The deck state the controller's LEDs show that lives inside upstream's
  * components: hot cue slots and the pad row's mode (Player.tsx), and BEAT
- * SYNC (App.tsx). Each owner publishes it with one `FLX:` hook line; the
- * bridge reads it with `usePerformDeckState`.
+ * SYNC (App.tsx). Each owner publishes it with an `FLX:` hook line; the
+ * bridge reads it with `usePerformDeckState`. The loop is here too, because
+ * what CALL and RELOOP run depends on it (`mapping.ts`).
  *
- * Used by: `Player.tsx` (`usePublishPerformDeck`), `App.tsx`
- * (`usePublishPerformSync`), `usePerformBridge.ts`.
+ * Used by: `Player.tsx` (`usePublishPerformDeck`, `usePublishPerformLoop`),
+ * `App.tsx` (`usePublishPerformSync`), `usePerformBridge.ts`.
  */
 import { useEffect, useSyncExternalStore } from "react";
 
 import type { Cue, DeckId } from "@/ipc/types";
 import { hotCue } from "@/lib/cues";
 import type { PadMode } from "@/lib/player";
-import type { PerformDeckLeds } from "./types";
+import type { PerformDeckLeds, PerformLoop } from "./types";
 
 export interface PerformDeckState {
   /** Slot A..H set; always eight long. */
   hotCues: readonly boolean[];
   synced: boolean;
   padMode: PerformDeckLeds["padMode"];
+  loop: PerformLoop;
+  /** A LOOP IN waits for its OUT. */
+  loopPending: boolean;
 }
 
 export type PerformDecks = Readonly<Record<DeckId, PerformDeckState>>;
 
 const HOT_CUE_LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
 const NO_HOT_CUES: readonly boolean[] = HOT_CUE_LETTERS.map(() => false);
-const EMPTY: PerformDeckState = { hotCues: NO_HOT_CUES, synced: false, padMode: null };
+const EMPTY: PerformDeckState = { hotCues: NO_HOT_CUES, synced: false, padMode: null, loop: "none", loopPending: false };
 
 let decks: PerformDecks = { a: EMPTY, b: EMPTY };
 const listeners = new Set<() => void>();
@@ -33,6 +37,8 @@ const listeners = new Set<() => void>();
 function sameState(a: PerformDeckState, b: PerformDeckState): boolean {
   return a.synced === b.synced
     && a.padMode === b.padMode
+    && a.loop === b.loop
+    && a.loopPending === b.loopPending
     && a.hotCues.length === b.hotCues.length
     && a.hotCues.every((set, index) => set === b.hotCues[index]);
 }
@@ -84,6 +90,22 @@ export function usePublishPerformDeck(deck: DeckId, { cues, padMode }: { cues: r
     publishPerformDeckState(deck, { hotCues: hotCueSlots(cues), padMode: performPadMode(padMode) });
   }, [deck, cues, padMode]);
   useEffect(() => () => publishPerformDeckState(deck, { hotCues: NO_HOT_CUES, padMode: null }), [deck]);
+}
+
+/**
+ * Player's second hook line, below its loop state. Takes `playback.loop`
+ * itself, which is what upstream's `reloop` and `loopHalf` test: choosing by
+ * anything else could pick a command that then does nothing.
+ */
+export function usePublishPerformLoop(
+  deck: DeckId,
+  { loop, pendingIn }: { loop: { active: boolean } | null; pendingIn: boolean },
+): void {
+  const state: PerformLoop = loop === null ? "none" : loop.active ? "active" : "stored";
+  useEffect(() => {
+    publishPerformDeckState(deck, { loop: state, loopPending: pendingIn });
+  }, [deck, state, pendingIn]);
+  useEffect(() => () => publishPerformDeckState(deck, { loop: "none", loopPending: false }), [deck]);
 }
 
 /**

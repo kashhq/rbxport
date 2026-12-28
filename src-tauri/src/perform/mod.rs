@@ -126,8 +126,9 @@ impl Perform {
             leds::vu_level(left.max(right))
         });
         let ui = *self.ui.lock();
+        let [ui_a, ui_b] = &ui;
         let next = leds::compose(snapshot.as_ref(), level, &ui, &self.host.lock());
-        frames.next(next, snapshot.as_ref())
+        frames.next(next, snapshot.as_ref(), [ui_a.loop_pending, ui_b.loop_pending], Instant::now())
     }
 
     /// A controller is connected: tell the bridge. The cue bus follows the

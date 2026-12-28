@@ -108,10 +108,33 @@ describe("usePerformBridge", () => {
     await emit({ kind: "browse", delta: 2, shift: false });
     expect(runCommand.mock.calls).toEqual([
       ["hotCueC", { scope: "b" }],
-      ["jumpBackward8Bars", { scope: "a" }],
+      ["deleteMemoryCue", { scope: "a" }],
       ["moveDown", { scope: "main" }],
       ["moveDown", { scope: "main" }],
     ]);
+  });
+
+  it("picks CALL and RELOOP by the loop the deck has when the press lands", async () => {
+    const press = (button: "callBack" | "reloop") => emit({ kind: "button", deck: "a", button, shift: false, pressed: true });
+    await press("callBack");
+    await press("reloop");
+    act(() => publishPerformDeckState("a", { loop: "active" }));
+    await press("callBack");
+    act(() => publishPerformDeckState("a", { loop: "stored" }));
+    await press("reloop");
+    expect(runCommand.mock.calls).toEqual([
+      ["previousMemoryCue", { scope: "a" }],
+      ["beatLoop4", { scope: "a" }],
+      ["loopHalf", { scope: "a" }],
+      ["reloop", { scope: "a" }],
+    ]);
+  });
+
+  it("reports a LOOP IN that waits for its OUT", async () => {
+    await emit({ kind: "connected", name: "DDJ-FLX4" });
+    act(() => publishPerformDeckState("b", { loopPending: true }));
+    expect(host.leds.at(-1)?.b.loopPending).toBe(true);
+    expect(host.leds.at(-1)?.a.loopPending).toBe(false);
   });
 
   it("runs nothing on a release but CUE's, which ends the preview", async () => {
@@ -161,7 +184,7 @@ describe("usePerformBridge", () => {
     expect(state.connected).toBe("DDJ-FLX4");
     expect(host.leds).toHaveLength(1);
     expect(host.leds[0]?.a).toEqual({
-      hotCues: Array.from({ length: 8 }, () => false), sync: false, cue: false, padMode: null,
+      hotCues: Array.from({ length: 8 }, () => false), sync: false, cue: false, padMode: null, loopPending: false,
     });
 
     await act(async () => {

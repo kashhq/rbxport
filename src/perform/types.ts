@@ -17,6 +17,9 @@ export type PerformButton =
 export type PerformPadMode =
   | "hotCue" | "beatJump" | "beatLoop" | "sampler" | "keyboard" | "padFx1" | "padFx2" | "keyShift";
 
+/** A deck's loop: none set, set but exited, or playing. */
+export type PerformLoop = "none" | "stored" | "active";
+
 export type PerformGlobalButton = "browsePress" | "loadA" | "loadB";
 
 export type PerformEvent =
@@ -43,6 +46,8 @@ export interface PerformDeckLeds {
   hotCues: boolean[];
   sync: boolean;
   cue: boolean;
+  /** LOOP IN is pressed and waits for its OUT; the host blinks it. */
+  loopPending: boolean;
   /** The pad mode the UI is showing, or null when it has no opinion. */
   padMode: "hotCue" | "beatJump" | "beatLoop" | "keyShift" | null;
 }

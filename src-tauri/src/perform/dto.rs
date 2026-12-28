@@ -181,6 +181,7 @@ pub struct PerformDeckLedsDto {
     pub hot_cues: Vec<bool>,
     pub sync: bool,
     pub cue: bool,
+    pub loop_pending: bool,
     pub pad_mode: Option<UiPadModeDto>,
 }
 
@@ -313,6 +314,7 @@ mod tests {
                 "masterTempo": false,
                 "quantize": true,
                 "cue": false,
+                "loopPending": true,
                 "padMode": pad_mode,
             })
         };
@@ -321,6 +323,7 @@ mod tests {
         assert_eq!(leds.a.pad_mode, Some(UiPadModeDto::HotCue));
         assert_eq!(leds.b.pad_mode, None);
         assert!(leds.a.sync);
+        assert!(leds.a.loop_pending);
         assert_eq!(leds.a.hot_cues.len(), 8);
         assert!(serde_json::from_value::<PerformLedsDto>(json!({"a": deck(json!("sampler")), "b": deck(json!(null))})).is_err());
     }

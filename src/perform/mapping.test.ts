@@ -7,16 +7,20 @@ import { describe, expect, it } from "vitest";
 
 import { beatLoopLength, fixedJump, type Action } from "@/lib/shortcuts";
 import {
-  BEAT_JUMP_PAD_STEPS, BEAT_LOOP_PAD_BEATS, BUTTON_ACTIONS, BUTTON_RELEASE_ACTIONS, commandsFor, GLOBAL_ACTIONS, isPress, PAD_ACTIONS,
+  BEAT_JUMP_PAD_STEPS, BEAT_LOOP_PAD_BEATS, BUTTON_ACTIONS, BUTTON_RELEASE_ACTIONS, commandsFor as commandsWith, GLOBAL_ACTIONS, isPress, PAD_ACTIONS,
 } from "./mapping";
-import type { PerformButton, PerformDeck, PerformEvent, PerformPadMode } from "./types";
+import type { PerformButton, PerformDeck, PerformEvent, PerformLoop, PerformPadMode } from "./types";
 
 const button = (deck: PerformDeck, name: PerformButton, shift = false, pressed = true): PerformEvent =>
   ({ kind: "button", deck, button: name, shift, pressed });
 const pad = (deck: PerformDeck, mode: PerformPadMode, index: number, shift = false, pressed = true): PerformEvent =>
   ({ kind: "pad", deck, mode, pad: index, shift, pressed });
 
+/** Both decks with the same loop: none unless a test says otherwise. */
+const commandsFor = (event: PerformEvent, loop: PerformLoop = "none") => commandsWith(event, { a: { loop }, b: { loop } });
+
 describe("deck buttons", () => {
+  /** With no loop on the deck. */
   const rows: [PerformButton, boolean, Action | null][] = [
     ["play", false, "playPause"],
     ["play", true, null],
@@ -32,12 +36,12 @@ describe("deck buttons", () => {
     ["loopIn", true, null],
     ["loopOut", false, "loopOut"],
     ["loopOut", true, null],
-    ["reloop", false, "reloop"],
+    ["reloop", false, "beatLoop4"],
     ["reloop", true, null],
-    ["callBack", false, "loopHalf"],
-    ["callBack", true, "jumpBackward8Bars"],
-    ["callForward", false, "loopDouble"],
-    ["callForward", true, "jumpForward8Bars"],
+    ["callBack", false, "previousMemoryCue"],
+    ["callBack", true, "deleteMemoryCue"],
+    ["callForward", false, "nextMemoryCue"],
+    ["callForward", true, "memoryCue"],
   ];
 
   it("covers every button both ways", () => {
@@ -65,9 +69,28 @@ describe("deck buttons", () => {
     }
   });
 
-  it("puts SHIFT + CALL on the longest fixed jump each way", () => {
-    expect(fixedJump("jumpBackward8Bars")).toEqual({ beats: 32, direction: -1 });
-    expect(fixedJump("jumpForward8Bars")).toEqual({ beats: 32, direction: 1 });
+  it.each<[PerformButton, PerformLoop, Action]>([
+    ["reloop", "stored", "reloop"],
+    ["reloop", "active", "reloop"],
+    ["callBack", "stored", "previousMemoryCue"],
+    ["callBack", "active", "loopHalf"],
+    ["callForward", "stored", "nextMemoryCue"],
+    ["callForward", "active", "loopDouble"],
+  ])("%s with the loop %s runs %s", (name, loop, action) => {
+    expect(commandsFor(button("a", name), loop)).toEqual([{ action, scope: "a" }]);
+  });
+
+  it("goes by the pressed deck's loop, not the other's", () => {
+    const decks = { a: { loop: "active" }, b: { loop: "none" } } as const;
+    expect(commandsWith(button("a", "callBack"), decks)).toEqual([{ action: "loopHalf", scope: "a" }]);
+    expect(commandsWith(button("b", "callBack"), decks)).toEqual([{ action: "previousMemoryCue", scope: "b" }]);
+  });
+
+  it("leaves every other button and SHIFT alone whatever the loop", () => {
+    for (const [name, shift, action] of rows) {
+      if (!shift && ["reloop", "callBack", "callForward"].includes(name)) continue;
+      expect(commandsFor(button("a", name, shift), "active")).toEqual(action ? [{ action, scope: "a" }] : []);
+    }
   });
 });
 

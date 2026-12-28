@@ -27,14 +27,16 @@ host emits `perform:event` and the bridge runs the upstream command.
 | Platter touch + rotate | fast | `scrub_begin` / `scrub_to_ms` (accumulated) / `scrub_end`: the audible drag is already a scratch primitive |
 | Side ring / untouched platter | fast | pitch bend: `set_tempo(base × (1 + k·delta))`, decays to `base` 80 ms after the last tick |
 | SHIFT + platter | fast | fast search: `seek_ms` by delta × 150 ms |
-| TEMPO slider | fast | `set_tempo(ratio)`, fixed ±6 % (`TEMPO_RANGE`). Soft takeover: on connect and after every engine rebuild the slider is inactive; it becomes active when its ratio lands within 0.001 of the deck's engine tempo or crosses it between two consecutive slider values. Never replayed onto a rebuilt engine |
+| TEMPO slider | fast | `set_tempo(ratio)` over the deck's range (`TempoRange`: ±6, ±10, ±16 %, WIDE), stepped by SHIFT + BEAT SYNC. Soft takeover: on connect, after every engine rebuild and on a range change the slider is inactive; it becomes active when its ratio lands within 0.001 of the deck's engine tempo or crosses it between two consecutive slider values. Never replayed onto a rebuilt engine |
 | TRIM, EQ ×3, channel fader | fast | `MixerSettings` channel: `set_trim`, `set_band`, fader |
 | Crossfader | fast | `MixerSettings::set_crossfade` |
 | FILTER | fast | needs a per-channel filter in the strip (not in upstream; our `FLX:` addition) |
 | HEADPHONES MIX, channel CUE (PFL) | fast | the cue bus (ours, in `rbl-deck`) |
 | CUE | slow | `cue` on press, `cueRelease` (ours) on release: ends a preview as the key's keyup does |
-| BEAT SYNC / long / SHIFT | slow | `sync` / `masterTempo` / tempo range |
-| LOOP IN/OUT, RELOOP, CALL ◀ ▶ | slow | `loopIn`, `loopOut`, `reloop`, `loopHalf`, `loopDouble` |
+| BEAT SYNC / long / SHIFT | slow / slow / host | `sync` / `masterTempo` / next tempo range, on that deck's slider only; the screen's own range is separate view state |
+| LOOP IN/OUT | slow | `loopIn`, `loopOut`; the LOOP IN LED blinks while an IN waits for its OUT |
+| RELOOP/EXIT | slow | `reloop`; with no loop set, `beatLoop4` |
+| CALL ◀ ▶ | slow | loop playing: `loopHalf`, `loopDouble`; otherwise `previousMemoryCue`, `nextMemoryCue`. SHIFT: `deleteMemoryCue`, `memoryCue` |
 | Hot cue pads 1–8, SHIFT | slow | `hotCueA`…`hotCueH`, `clearHotCueA`… |
 | Beat loop pads | slow | `beatLoop1`…`beatLoop32` on pads 3–8 (upstream's `BEAT_LOOP_BEATS`); the ¼ and ½ pads have no upstream command |
 | Beat jump pads | slow | upstream's fixed jumps (`FIXED_JUMPS`) |
