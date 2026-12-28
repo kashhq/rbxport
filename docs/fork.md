@@ -25,6 +25,7 @@ need no marker; their paths are listed below.
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
 | `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
 | `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
+| `src-tauri/src/fork.rs` | What the fork turns off in upstream's app: the update check. |
 | `docs/perform/` | Design notes and the controller references. |
 | `scripts/fork/` | `upstream.mjs`: `status` before a sync, `check` on every test run. |
 | `AGENTS.md`, `CLAUDE.md`, `docs/fork.md`, `docs/decisions.md` | Fork context. Upstream has none of these. |
@@ -34,7 +35,8 @@ need no marker; their paths are listed below.
 Each one is a conflict point at the next sync, so each must be small and
 marked. Add to this list in the same change as the edit.
 
-- `src-tauri/src/lib.rs` (3): `mod perform;` after `mod network_labels;`;
+- `src-tauri/src/lib.rs` (4): `mod perform;` and `mod fork;` after
+  `mod network_labels;`;
   `crate::perform::start(app.handle())` in `setup` after
   `spawn_library_load` (it manages `Arc<Perform>` itself and starts the
   controller watcher); `perform_status, perform_leds` at the end of
@@ -45,6 +47,11 @@ marked. Add to this list in the same change as the edit.
   `ChannelSettings` a `level` (default 1.0) with `set_level`/`level`, and
   `Channel::process` multiplies it into the crossfader gain before
   smoothing, so it sits after the PFL tap. Tested in our `tests/cue.rs`.
+- No self-update: `src-tauri/src/update.rs` (1), `ask_feed` calls
+  `fork::refuse_update_check` before it contacts a feed. A test in `fork.rs`
+  fails if a sync loses the line or adds another place that asks a feed.
+  `src/views/settings/AboutPane.tsx` (2): an import, and our sentence in place
+  of the one about background updates.
 - `src/app/App.tsx`: four `FLX:` lines: the `usePublishPerformSync` import
   after the `useNativeMenu` import; the lazy `PerformBridge` import after the
   other `lazy(...)` dialogs; `usePublishPerformSync(sync.on)` right after the

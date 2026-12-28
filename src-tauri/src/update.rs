@@ -434,6 +434,7 @@ fn feed_updater(
 
 /// What one feed offers on `channel`.
 async fn ask_feed(app: &AppHandle, channel: UpdateChannel, feed: Option<&str>) -> AppResult<Option<Update>> {
+    crate::fork::refuse_update_check()?; // FLX: upstream's releases would replace the fork
     feed_updater(app, channel, feed)
         .map_err(|e| updater_error("The updater is not configured.", e))?
         .check()
