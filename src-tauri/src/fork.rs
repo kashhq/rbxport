@@ -22,6 +22,7 @@ pub fn refuse_update_check() -> AppResult<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "a failed lookup is the test failing")]
 mod tests {
     use super::*;
 
@@ -39,7 +40,7 @@ mod tests {
         let (_, asked) = source.split_once("async fn ask_feed(").expect("ask_feed is gone; find what contacts the feed now");
         let refused = asked.find("crate::fork::refuse_update_check()?").expect("ask_feed lost its FLX: hook");
         assert!(refused < asked.find(".check()").expect("ask_feed no longer checks"), "refused after the check");
-        let app = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let (app, _) = source.split_once("\nmod tests {").expect("update.rs has no test module to leave out");
         assert_eq!(app.matches(".check()").count(), 1, "another place contacts a feed");
         assert_eq!(app.matches("feed_updater(").count(), 2, "feed_updater has a caller besides ask_feed");
     }
