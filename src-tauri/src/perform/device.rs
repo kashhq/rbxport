@@ -234,13 +234,23 @@ fn drive(mut out: MidiOutputConnection, app: &AppHandle, perform: &Perform, stop
     let mut held: Option<Arc<Engine>> = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
-        // The first one doubles as the request for every knob and fader's
-        // position (flx4-midi §5.1), which then arrive as ordinary events.
         if keepalive_at.is_none_or(|at| now.duration_since(at) >= KEEPALIVE_EVERY) {
             if let Err(error) = out.send(&Flx4::KEEPALIVE) {
                 tracing::warn!(%error, "perform: keep-alive failed, the controller is gone");
                 failed.store(true, Ordering::Relaxed);
                 return;
+            }
+            // Once, after the first keep-alive: every knob's and fader's
+            // position then arrives as ordinary events, so the mixer starts
+            // where the hardware stands rather than at its defaults until
+            // each one is moved. The tempo sliders keep their soft takeover.
+            if keepalive_at.is_none() {
+                if let Err(error) = out.send(&Flx4::POSITION_QUERY) {
+                    tracing::warn!(%error, "perform: position query failed, the controller is gone");
+                    failed.store(true, Ordering::Relaxed);
+                    return;
+                }
+                tracing::debug!("perform: asked the controller for its knob and fader positions");
             }
             keepalive_at = Some(now);
         }

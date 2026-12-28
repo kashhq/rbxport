@@ -33,10 +33,13 @@ pub struct Flx4 {
 }
 
 impl Flx4 {
-    /// Send at startup (the controller answers with every knob and fader
-    /// position) and then every [`Self::KEEPALIVE_INTERVAL_MS`]. flx4-midi §5.1
+    /// Send at startup and then every [`Self::KEEPALIVE_INTERVAL_MS`]. It does
+    /// not ask for positions; [`Self::POSITION_QUERY`] does. flx4-midi §5.1
     pub const KEEPALIVE: [u8; 12] = map::KEEPALIVE;
     pub const KEEPALIVE_INTERVAL_MS: u64 = map::KEEPALIVE_INTERVAL_MS;
+    /// Send once per connection: the controller answers with every knob's and
+    /// fader's position, as ordinary control changes. flx4-midi §5.1
+    pub const POSITION_QUERY: [u8; 12] = map::POSITION_QUERY;
 
     pub fn new() -> Self {
         Self::default()
