@@ -80,6 +80,8 @@ Ours, additive on top:
 | Controller crate | `cargo test -p rbl-controller` |
 | Deck engine | `cargo test -p rbl-deck` |
 | App shell | `cargo clippy -p rbxport --all-targets -- -D warnings` |
+| What's new upstream | `node scripts/fork/upstream.mjs status` |
+| Fork stays an add-on (also in `pnpm test`) | `node scripts/fork/upstream.mjs check` |
 | Sync upstream | `/fork-sync` (claude-kit) |
 
 ## Workflow

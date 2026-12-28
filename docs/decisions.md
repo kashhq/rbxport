@@ -121,3 +121,12 @@ add-on fails the gate however small; ours is 2.2 KB.
 Decision: `check-bundle-size.ts` adds 5 KB to upstream's limit on one `FLX:`
 line; `perf-budgets.json` is not edited. The initial-chunk gate is unchanged.
 Consequence: upstream's future limit changes apply to us as they are.
+
+## 2026-12-28 — A test holds performance mode to being an add-on
+
+Why: "additive, `FLX:`-marked, listed in `docs/fork.md`" was prose, and three
+files had already gone unlisted. Each unlisted edit is a surprise at a sync.
+Decision: `scripts/fork/upstream.mjs check` diffs the tree against the synced
+upstream commit; `src/perform/fork.test.ts` runs it in `pnpm test`.
+Consequence: the test needs git history (not a shallow clone), and a sync
+branch fails it until `docs/fork.md` records the new commit.
