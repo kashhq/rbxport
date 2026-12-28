@@ -2,6 +2,8 @@
 //! own state, composed into one `rbl_controller::Leds` frame and diffed
 //! against the last one sent.
 
+use std::time::{Duration, Instant};
+
 use rbl_controller::{DeckLeds, Leds, PadMode};
 use rbl_deck::{DeckSnapshot, Snapshot};
 
@@ -13,12 +15,18 @@ use super::route::HostState;
 /// rekordbox's on the FLX4.
 const VU_FLOOR_DB: f32 = -40.0;
 
+/// How long LOOP IN stays lit, then dark, while it waits for its OUT:
+/// `BiteDJ`'s 500 ms (docs/perform/bitedj.md) `[OBS BiteDJ mapping]`.
+const BLINK: Duration = Duration::from_millis(500);
+
 /// What the bridge last reported for one deck (`perform_leds`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UiDeck {
     pub hot_cues: [bool; 8],
     pub sync: bool,
     pub cue: bool,
+    /// A LOOP IN waits for its OUT.
+    pub loop_pending: bool,
     pub pad_mode: Option<PadMode>,
 }
 
@@ -30,7 +38,13 @@ impl From<PerformDeckLedsDto> for UiDeck {
         for (slot, set) in hot_cues.iter_mut().zip(dto.hot_cues) {
             *slot = set;
         }
-        Self { hot_cues, sync: dto.sync, cue: dto.cue, pad_mode: dto.pad_mode.map(PadMode::from) }
+        Self {
+            hot_cues,
+            sync: dto.sync,
+            cue: dto.cue,
+            loop_pending: dto.loop_pending,
+            pad_mode: dto.pad_mode.map(PadMode::from),
+        }
     }
 }
 
@@ -62,6 +76,7 @@ fn deck_leds(snapshot: Option<&DeckSnapshot>, ui: &UiDeck, host_pfl: bool, host_
         pfl: host_pfl,
         // The engine knows a loop is running, not how the UI got there; all
         // three loop buttons light for it (flx4-midi §3.1 blinks them).
+        // A LOOP IN that waits for its OUT blinks: `LedFrames::next`.
         loop_in: looping,
         loop_out: looping,
         reloop: looping,
@@ -97,6 +112,8 @@ pub fn compose(snapshot: Option<&Snapshot>, level: u8, ui: &[UiDeck; 2], host: &
 pub struct LedFrames {
     previous: Option<Leds>,
     load_ids: [u64; 2],
+    /// Since when each deck's LOOP IN has waited for its OUT.
+    pending_since: [Option<Instant>; 2],
 }
 
 impl LedFrames {
@@ -105,7 +122,18 @@ impl LedFrames {
     /// `loaded` for this frame, so the next frame's write retriggers the
     /// jog-ring animation: the diff alone never resends an unchanged LED
     /// (`docs/decisions.md`, "FLX4 LEDs render as a fixed frame and diff").
-    pub fn next(&mut self, mut next: Leds, snapshot: Option<&Snapshot>) -> Vec<[u8; 3]> {
+    ///
+    /// A deck in `pending` blinks its LOOP IN, lit first, so the press shows
+    /// at once whenever it lands.
+    pub fn next(&mut self, mut next: Leds, snapshot: Option<&Snapshot>, pending: [bool; 2], now: Instant) -> Vec<[u8; 3]> {
+        for ((leds, since), pending) in next.decks.iter_mut().zip(&mut self.pending_since).zip(pending) {
+            if pending {
+                let waited = now.saturating_duration_since(*since.get_or_insert(now));
+                leds.loop_in = (waited.as_millis() / BLINK.as_millis()).is_multiple_of(2);
+            } else {
+                *since = None;
+            }
+        }
         if let Some(snapshot) = snapshot {
             for (i, deck) in [&snapshot.a, &snapshot.b].into_iter().enumerate() {
                 let (Some(seen), Some(leds)) = (self.load_ids.get_mut(i), next.decks.get_mut(i)) else { continue };
@@ -140,6 +168,10 @@ mod tests {
         compose(Some(snapshot), 0, &[UiDeck::default(); 2], &HostState::default())
     }
 
+    fn step(frames: &mut LedFrames, snapshot: &Snapshot) -> Vec<[u8; 3]> {
+        frames.next(frame(snapshot), Some(snapshot), [false; 2], Instant::now())
+    }
+
     /// The jog-ring write for deck 1: note-on Ch 16, note 0 (flx4-midi §3.3).
     fn ring(messages: &[[u8; 3]]) -> Option<u8> {
         messages.iter().find(|m| m[0] == 0x9F && m[1] == 0x00).map(|m| m[2])
@@ -149,20 +181,43 @@ mod tests {
     fn a_second_load_retriggers_the_jog_ring_animation() {
         let mut frames = LedFrames::default();
         let first = snapshot(1);
-        assert_eq!(ring(&frames.next(frame(&first), Some(&first))), Some(0x7F));
-        assert_eq!(ring(&frames.next(frame(&first), Some(&first))), None, "nothing changed");
+        assert_eq!(ring(&step(&mut frames, &first)), Some(0x7F));
+        assert_eq!(ring(&step(&mut frames, &first)), None, "nothing changed");
         let second = snapshot(2);
-        assert_eq!(ring(&frames.next(frame(&second), Some(&second))), Some(0x00), "blanked for one frame");
-        assert_eq!(ring(&frames.next(frame(&second), Some(&second))), Some(0x7F), "and lit again");
+        assert_eq!(ring(&step(&mut frames, &second)), Some(0x00), "blanked for one frame");
+        assert_eq!(ring(&step(&mut frames, &second)), Some(0x7F), "and lit again");
     }
 
     #[test]
     fn a_first_load_lights_the_ring_without_a_blank_frame() {
         let mut frames = LedFrames::default();
         let empty = snapshot(0);
-        frames.next(frame(&empty), Some(&empty));
+        step(&mut frames, &empty);
         let loaded = snapshot(5);
-        assert_eq!(ring(&frames.next(frame(&loaded), Some(&loaded))), Some(0x7F));
+        assert_eq!(ring(&step(&mut frames, &loaded)), Some(0x7F));
+    }
+
+    #[test]
+    fn a_loop_in_that_waits_for_its_out_blinks_from_lit() {
+        let mut frames = LedFrames::default();
+        let empty = snapshot(0);
+        // Deck 2's LOOP IN and its shift mirror (flx4-midi §3.1).
+        let mut lit_at = |pending: bool, now: Instant| {
+            let sent = frames.next(frame(&empty), Some(&empty), [false, pending], now);
+            let write = |note| sent.iter().find(|m| m[0] == 0x91 && m[1] == note).map(|m| m[2]);
+            assert_eq!(write(0x10), write(0x4C), "SHIFT must not change what the LED shows");
+            assert!(!sent.iter().any(|m| m[0] == 0x90 && m[1] == 0x10 && m[2] != 0), "deck 1 is not waiting");
+            write(0x10)
+        };
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+        lit_at(false, start);
+        assert_eq!(lit_at(true, ms(730)), Some(0x7F), "lit as soon as it is pressed");
+        assert_eq!(lit_at(true, ms(1_229)), None, "still lit");
+        assert_eq!(lit_at(true, ms(1_230)), Some(0x00));
+        assert_eq!(lit_at(true, ms(1_730)), Some(0x7F));
+        assert_eq!(lit_at(false, ms(1_800)), Some(0x00), "OUT, or a dropped IN, ends it");
+        assert_eq!(lit_at(true, ms(2_000)), Some(0x7F), "and the next one starts lit again");
     }
 
     #[test]

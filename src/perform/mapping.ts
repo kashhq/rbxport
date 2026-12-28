@@ -10,7 +10,7 @@
  */
 import type { CommandScope } from "@/lib/commands";
 import { FIXED_JUMPS, type Action } from "@/lib/shortcuts";
-import type { PerformButton, PerformEvent, PerformGlobalButton, PerformPadMode } from "./types";
+import type { PerformButton, PerformDeck, PerformEvent, PerformGlobalButton, PerformLoop, PerformPadMode } from "./types";
 
 export interface PerformCommand {
   action: Action;
@@ -23,23 +23,32 @@ export interface ShiftPair {
   shift: Action | null;
 }
 
-function fixedJump(beats: number, direction: 1 | -1): Action | null {
-  return FIXED_JUMPS.find((jump) => jump.beats === beats && jump.direction === direction)?.action ?? null;
+/** What a button runs when that depends on the deck's loop. */
+export type ByLoop = Readonly<Record<PerformLoop, Action>>;
+
+export interface ButtonPair {
+  plain: Action | ByLoop | null;
+  shift: Action | null;
 }
 
-function longestFixedJump(direction: 1 | -1): Action | null {
-  const longest = FIXED_JUMPS
-    .filter((jump) => jump.direction === direction)
-    .reduce<(typeof FIXED_JUMPS)[number] | null>((best, jump) => (best === null || jump.beats > best.beats ? jump : best), null);
-  return longest?.action ?? null;
+/** Each deck's loop, as `deckState.ts` holds it. */
+export type DeckLoops = Readonly<Record<PerformDeck, { loop: PerformLoop }>>;
+
+function fixedJump(beats: number, direction: 1 | -1): Action | null {
+  return FIXED_JUMPS.find((jump) => jump.beats === beats && jump.direction === direction)?.action ?? null;
 }
 
 /**
  * The deck buttons. PFL itself is the host's (the cue bus); PLAY comes here
  * rather than to the engine so that the UI stays the one owner of quantized
- * play. SHIFT + CALL is the longest fixed jump each way: 8 bars.
+ * play. SHIFT + SYNC is the host's too: it steps the TEMPO slider's range.
+ *
+ * CALL is CUE/LOOP CALL: it resizes a loop that is playing, and otherwise
+ * steps through the memory cues; with SHIFT it deletes the memory cue at the
+ * playhead (back) or stores one (forward), loop or not. RELOOP/EXIT with no
+ * loop to go back to starts one of 4 beats (docs/perform/bitedj.md).
  */
-export const BUTTON_ACTIONS: Readonly<Record<PerformButton, ShiftPair>> = {
+export const BUTTON_ACTIONS: Readonly<Record<PerformButton, ButtonPair>> = {
   play: { plain: "playPause", shift: null },
   cue: { plain: "cue", shift: null },
   sync: { plain: "sync", shift: null },
@@ -47,9 +56,15 @@ export const BUTTON_ACTIONS: Readonly<Record<PerformButton, ShiftPair>> = {
   pfl: { plain: null, shift: "quantize" },
   loopIn: { plain: "loopIn", shift: null },
   loopOut: { plain: "loopOut", shift: null },
-  reloop: { plain: "reloop", shift: null },
-  callBack: { plain: "loopHalf", shift: longestFixedJump(-1) },
-  callForward: { plain: "loopDouble", shift: longestFixedJump(1) },
+  reloop: { plain: { none: "beatLoop4", stored: "reloop", active: "reloop" }, shift: null },
+  callBack: {
+    plain: { none: "previousMemoryCue", stored: "previousMemoryCue", active: "loopHalf" },
+    shift: "deleteMemoryCue",
+  },
+  callForward: {
+    plain: { none: "nextMemoryCue", stored: "nextMemoryCue", active: "loopDouble" },
+    shift: "memoryCue",
+  },
 };
 
 /**
@@ -132,18 +147,23 @@ function pick(pair: ShiftPair | undefined, shift: boolean): Action | null {
   return shift ? pair.shift : pair.plain;
 }
 
+function pickButton(pair: ButtonPair, shift: boolean, loop: PerformLoop): Action | null {
+  if (shift) return pair.shift;
+  return typeof pair.plain === "object" && pair.plain !== null ? pair.plain[loop] : pair.plain;
+}
+
 /**
  * The commands an event runs, in order: none for an unmapped control, one
  * per detent for the browse knob.
  */
-export function commandsFor(event: PerformEvent): PerformCommand[] {
+export function commandsFor(event: PerformEvent, decks: DeckLoops): PerformCommand[] {
   switch (event.kind) {
     case "connected":
     case "disconnected":
       return [];
     case "button": {
       const action = event.pressed
-        ? pick(BUTTON_ACTIONS[event.button], event.shift)
+        ? pickButton(BUTTON_ACTIONS[event.button], event.shift, decks[event.deck].loop)
         : BUTTON_RELEASE_ACTIONS[event.button] ?? null;
       return action ? [{ action, scope: event.deck }] : [];
     }

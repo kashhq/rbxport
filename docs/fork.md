@@ -61,9 +61,10 @@ marked. Add to this list in the same change as the edit.
 - `src/lib/shortcuts.ts`: one `FLX:` line in the `Action` union,
   `"cueRelease"` after `"cue"`. No key binds it. (`loadPlayer2` is
   upstream's since v1.10.0.)
-- `src/views/player/Player.tsx`: three `FLX:` lines: the `usePublishPerformDeck`
-  import after the CSS module import; `usePublishPerformDeck(deck, { cues, padMode })`
-  right after `useTrackCues`; in `deckCommands`, `cueRelease` (calls
+- `src/views/player/Player.tsx`: four `FLX:` lines: the `usePublishPerformDeck`,
+  `usePublishPerformLoop` import after the CSS module import; `usePublishPerformDeck(deck, { cues, padMode })`
+  right after `useTrackCues`; `usePublishPerformLoop(deck, …)` right after the
+  `loopIn` state (it needs that and `playback.loop`); in `deckCommands`, `cueRelease` (calls
   `dropCue`, what the cue key's keyup calls) after `cue`.
 - `scripts/check-bundle-size.ts` (1): 5 KB added to upstream's total-bundle
   limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
@@ -137,6 +138,8 @@ Sync at every upstream release. v1.9 to v1.14.1 in one go was 1,116 commits.
 
 ## Known gaps against upstream
 
+- About > "Check for updates" ends in upstream's generic "Couldn't check for
+  updates. Please try again.", though the check is off on purpose.
 - Upstream (v1.12+) hands MASTER to the other deck when the crossfader or a
   trim takes the master off air, as reported by the on-screen `MixerStrip`.
   The controller's crossfader and trims go straight to the engine, so the UI

@@ -140,3 +140,21 @@ channels. Upstream's settings stay on screen with a sentence saying they do
 nothing, rather than being cut out of its `AboutPane`.
 Consequence: a new version means a sync and a build. A feed of our own would
 need our own signing key and `SELF_UPDATE` back on.
+
+## 2026-12-28 — CALL and RELOOP choose by the loop, in the bridge
+
+Why: BiteDJ's CALL and RELOOP do more with the same buttons, but which command
+to run depends on the deck's loop, and `commandsFor` knew no deck state.
+Decision: Player publishes `playback.loop`, the value upstream's `reloop` and
+`loopHalf` test themselves, and the table has a row per loop state. The owner
+gave up SHIFT + CALL's 8 bar jump for storing and deleting memory cues.
+Consequence: a button and its command never disagree about the loop. Beat FX
+waits until the owner has played on the hardware.
+
+## 2026-12-28 — The TEMPO slider's range is the host's, in the screen's steps
+
+Why: the screen's range is `useState` inside `TempoSlider` and `TempoField`,
+one each, so sharing it means editing both upstream components.
+Decision: `TempoRange` per deck in `route.rs`, with upstream's four steps, not
+Mixxx's (6/10/16/25 %) or BiteDJ's. A change re-arms soft takeover.
+Consequence: the screen does not show the controller's range; the log does.

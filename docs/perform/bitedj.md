@@ -18,14 +18,19 @@ first: GPL v2 as stated there, against rbxport's GPL-2.0-or-later.
 - The position query (flx4-midi §5.1). We had Mixxx's mistake: the keep-alive
   does not make the controller report its knobs and faders.
 
+- CALL ◀ ▶ step through memory cues unless a loop is playing; with SHIFT they
+  delete and store one. This replaced our SHIFT + CALL 8 bar jump. A memory
+  loop that is called starts playing, so the next CALL press resizes it: EXIT
+  first to go on stepping.
+- RELOOP/EXIT with no loop set starts a 4 beat loop.
+- SHIFT + BEAT SYNC steps the tempo range, in the screen's steps (6, 10, 16 %,
+  WIDE) and not BiteDJ's (8, 10, 25, 50, 100 %).
+- LOOP IN blinks, 500 ms a phase, while it waits for OUT.
+
 ## Worth taking, cheapest first
 
 | BiteDJ | Ours today | What it needs |
 | --- | --- | --- |
-| CALL ◀ ▶ step through memory cues when no loop is on; with SHIFT they delete and store one | CALL halves and doubles only; SHIFT jumps 8 bars | Bridge only: upstream has `previousMemoryCue`, `nextMemoryCue`, `memoryCue`, `deleteMemoryCue`. The bridge must know whether a loop is on |
-| RELOOP/EXIT with no loop yet starts a 4 beat loop | Runs `reloop` alone | Bridge only: `beatLoop4`; needs whether a loop is stored |
-| Tempo range cycles 8, 10, 25, 50, 100 % on SHIFT + SYNC | Fixed ±6 % | Host only: `TEMPO_RANGE` becomes state, with soft takeover re-armed on a change |
-| LOOP IN blinks while it waits for OUT | Steady | The LED model and a pending-loop flag |
 | FILTER knobs, with soft takeover | Knob decoded, does nothing | A filter per channel in the mixer strip |
 | Beat FX, LEFT/RIGHT stepping ⅛ to 4 beats | Not built | An effects engine, which rbxport has none of |
 

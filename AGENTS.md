@@ -91,5 +91,10 @@ Ours, additive on top:
 - Work on a branch, PR to `main`. Builds and test runs go through the
   `build:build-runner` agent, not the main context.
 - Every PR that edits an upstream file updates `docs/fork.md`.
+- `gh` defaults to the parent repo: always pass `-R kashhq/rbxport`. The fork
+  has no CI, so the local runs are the checks.
+- e2e: `pnpm build:mock` first, one `E2E_PORT` per parallel shard. On a cold
+  vite server the first few tests of a shard can time out; rerun them warm
+  with `--retries=0` before calling one flaky.
 - Decisions go in `docs/decisions.md` in the same PR as the code.
 - Upstream syncs are their own PR, merged with a merge commit, never squashed.

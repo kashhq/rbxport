@@ -11,7 +11,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Cue } from "@/ipc/types";
 import type { PadMode } from "@/lib/player";
 import {
-  __resetPerformDeckState, hotCueSlots, performDeckState, performPadMode, usePublishPerformDeck, usePublishPerformSync,
+  __resetPerformDeckState, hotCueSlots, performDeckState, performPadMode, usePublishPerformDeck, usePublishPerformLoop,
+  usePublishPerformSync,
 } from "./deckState";
 
 declare global {
@@ -24,6 +25,11 @@ let root: Root;
 
 function Deck({ cues, padMode }: { cues: readonly Cue[]; padMode: PadMode }) {
   usePublishPerformDeck("b", { cues, padMode });
+  return null;
+}
+
+function Loop(props: { loop: { active: boolean } | null; pendingIn: boolean }) {
+  usePublishPerformLoop("a", props);
   return null;
 }
 
@@ -55,13 +61,27 @@ describe("deckState", () => {
   it("publishes a deck's pads while it is mounted and darkens them after", () => {
     act(() => root.render(<Deck cues={[cue("A"), cue("C")]} padMode="cue" />));
     expect(performDeckState().b).toEqual({
-      hotCues: [true, false, true, false, false, false, false, false], synced: false, padMode: "hotCue",
+      hotCues: [true, false, true, false, false, false, false, false], synced: false, padMode: "hotCue", loop: "none", loopPending: false,
     });
     expect(performDeckState().a.padMode).toBeNull();
     act(() => root.render(<Deck cues={[cue("A"), cue("C")]} padMode="grid" />));
     expect(performDeckState().b.padMode).toBeNull();
     act(() => root.unmount());
     expect(performDeckState().b.hotCues.some(Boolean)).toBe(false);
+    root = createRoot(document.createElement("div"));
+  });
+
+  it("publishes a deck's loop and waiting IN while it is mounted and drops them after", () => {
+    const seen = (loop: { active: boolean } | null, pendingIn: boolean) => {
+      act(() => root.render(<Loop loop={loop} pendingIn={pendingIn} />));
+      return [performDeckState().a.loop, performDeckState().a.loopPending];
+    };
+    expect(seen(null, true)).toEqual(["none", true]);
+    expect(seen({ active: true }, false)).toEqual(["active", false]);
+    expect(seen({ active: false }, false)).toEqual(["stored", false]);
+    seen({ active: true }, true);
+    act(() => root.unmount());
+    expect([performDeckState().a.loop, performDeckState().a.loopPending]).toEqual(["none", false]);
     root = createRoot(document.createElement("div"));
   });
 
