@@ -66,7 +66,8 @@ is slow.
 
 The host polls `midir` ports every 2 s while no controller is connected
 (cheap: port enumeration, no I/O), opens the first port whose name matches a
-known map, sends the keep-alive at 200 ms, and writes the full LED state. A
+known map, asks once for every knob and fader position, sends the keep-alive
+at 200 ms, and writes the full LED state. A
 disconnect (send error) returns to polling. The keep-alive thread is the
 RX3 lease pattern in `src-tauri/src/rx3_link.rs`.
 

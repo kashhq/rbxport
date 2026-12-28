@@ -20,6 +20,7 @@ import layout from "./PaneLayout.module.css";
 import styles from "./Preferences.module.css";
 import { Button, Select, Toggle } from "./controls";
 import { useTranslation } from "@/i18n";
+import { SELF_UPDATE_OFF } from "@/perform/selfUpdate"; // FLX: the fork does not update itself
 
 /** Where a check this pane made itself has got to. */
 type UpdateStatus =
@@ -212,7 +213,7 @@ export function AboutPane() {
               onChange={(updateFrequency) => update("advanced", { updateFrequency })}
             />
           </div>
-          <p className={layout.help}>Updates download in the background and install after you quit.</p>
+          <p className={layout.help}>{SELF_UPDATE_OFF}</p>{/* FLX: the fork does not update itself */}
           <div className={styles.updateControls}>
             <Select
               label={t("Update channel")}

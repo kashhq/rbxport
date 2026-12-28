@@ -130,3 +130,13 @@ Decision: `scripts/fork/upstream.mjs check` diffs the tree against the synced
 upstream commit; `src/perform/fork.test.ts` runs it in `pnpm test`.
 Consequence: the test needs git history (not a shallow clone), and a sync
 branch fails it until `docs/fork.md` records the new commit.
+
+## 2026-12-28 — The fork never checks for updates
+
+Why: upstream's feed offers upstream's builds, signed with the key this app
+trusts; an installed copy of the fork would silently become the official app.
+Decision (owner): `update::ask_feed` refuses before any network call, on both
+channels. Upstream's settings stay on screen with a sentence saying they do
+nothing, rather than being cut out of its `AboutPane`.
+Consequence: a new version means a sync and a build. A feed of our own would
+need our own signing key and `SELF_UPDATE` back on.

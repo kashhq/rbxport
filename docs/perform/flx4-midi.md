@@ -291,8 +291,12 @@ on 0x97 (deck 1) / 0x99 (deck 2), shifted on 0x98 / 0x9A.
 
 1. **Keep-alive SysEx is mandatory.** The host sends this every **200 ms** and once at startup:
    `F0 00 40 05 00 00 04 05 00 50 02 F7`
-   The script says it was reverse-engineered with Wireshark. The startup send "seems to double as" a
-   query: the controller answers by **dumping current positions of all knobs and faders**. Without
+   The script says it was reverse-engineered with Wireshark. Mixxx's comment that it "seems to double
+   as" a position query is **wrong** per BiteDJ (commit `9031e384`, 2026-12-12): positions are only
+   reported when asked with a different message, sent once per connection:
+   `F0 00 40 05 00 00 04 05 00 03 01 F7`
+   The answer is every knob and fader as ordinary CCs, "within about 0.1 s". [OBS BiteDJ mapping; not
+   yet seen on our unit.] Without
    the keep-alive, the controller presumably drops back to standalone/demo behaviour (inferred, not stated).
 2. **No init SysEx beyond the keep-alive.** Startup only sends LED writes: VU off, jog animation on
    both decks, loop LEDs on, and pad-mode state.
