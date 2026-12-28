@@ -23,7 +23,10 @@ need no marker; their paths are listed below.
 | `crates/rbl-controller/` | Tauri-free controller logic: MIDI bytes ⇄ typed events, LED model, per-controller maps (FLX4 first). |
 | `src-tauri/src/perform/` | The app side: device discovery and hot-plug, the MIDI thread, the fast path into `rbl-deck`, the slow path (events to the UI), LED feedback. |
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
+| `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
+| `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
 | `docs/perform/` | Design notes and the controller references. |
+| `scripts/fork/` | `upstream.mjs`: `status` before a sync, `check` on every test run. |
 | `AGENTS.md`, `CLAUDE.md`, `docs/fork.md`, `docs/decisions.md` | Fork context. Upstream has none of these. |
 
 ## Divergences in upstream files
@@ -82,8 +85,13 @@ marked. Add to this list in the same change as the edit.
   - `crates/rbl-deck/tests/allocations.rs` (6): the measured sink passes a
     cue pair, with deck A PFL'd, so the cue path stays allocation-free.
   - `crates/rbl-deck/examples/stripcost.rs` (1): `None` for the new `tap`;
-    `examples/startcost.rs` (1) and `src-tauri/examples/deck_smoke.rs` (1):
+    `crates/rbl-deck/examples/startcost.rs` (1) and `src-tauri/examples/deck_smoke.rs` (1):
     the two-argument `Render` closure.
+
+`node scripts/fork/upstream.mjs check` enforces this list: every line we add
+to an upstream file carries the marker, no upstream code is only deleted, and
+every file we touch or add is named above. `pnpm test` runs it. A sync must
+update the Sync record's commit, or the check fails.
 
 Rules for an upstream-file edit:
 
@@ -92,6 +100,14 @@ Rules for an upstream-file edit:
 3. If upstream's `Player.tsx` or `commands.rs` needs a behaviour we lack,
    add it as a new command/handler registered from our files, not by
    editing their bodies.
+
+## Syncing
+
+1. `node scripts/fork/upstream.mjs status`: the newest upstream release, how
+   far ahead it is, and which files would conflict. Changes nothing but tags.
+2. `/fork-sync`: the merge, on its own branch and PR.
+
+Sync at every upstream release. v1.9 to v1.14.1 in one go was 1,116 commits.
 
 ## Sync record
 
