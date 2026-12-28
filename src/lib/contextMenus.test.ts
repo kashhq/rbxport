@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE,
+  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE, missingTrackMenuFor,
   SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type MenuContext, type MenuRow,
 } from "./contextMenus";
 
@@ -16,6 +16,14 @@ describe("MISSING_TRACK_MENU", () => {
       "Relocate",
       "Remove from Collection",
     ]);
+  });
+
+  it.each([
+    ["playlist", "removeFromPlaylist"], ["history", "removeFromHistory"], ["tagList", "removeFromTagList"],
+  ])("keeps the %s removal before Remove from Collection", (source, action) => {
+    const entries = entriesOf(missingTrackMenuFor(source));
+    expect(entries.map(entry => entry.action)).toEqual(["autoRelocate", "relocate", action, "removeFromCollection"]);
+    for (const entry of entries) expect(enabled(entry, { ...OPEN, readOnly: true })).toBe(false);
   });
 
   it("writes, so a read-only library greys all three", () => {
@@ -105,12 +113,40 @@ describe("trackMenuFor", () => {
 });
 
 describe("treeMenu", () => {
-  it("offers root creation actions on the Playlists collection", () => {
+  it("offers root creation actions on the Playlists collection, and Sort Items while it holds anything", () => {
+    // #443: rekordbox's Playlists heading has Sort Items too, once there is
+    // something under it (showTreeViewPopupMenu @0x10011b3cc).
     expect(entriesOf(treeMenu("collection")).map((e) => e.label)).toEqual([
+      "Export Playlist",
+      "Create New Playlist",
+      "Create New Intelligent Playlist",
+      "Create New Folder",
+      "Sort Items",
+    ]);
+    expect(entriesOf(treeMenu("collection", [], false)).map((e) => e.label)).toEqual([
       "Create New Playlist",
       "Create New Intelligent Playlist",
       "Create New Folder",
     ]);
+    expect(treeMenu("collection", [], false).at(-1)).not.toBe(SEPARATOR);
+  });
+
+  it("lists the connected devices under Export Playlist on the Playlists heading", () => {
+    const row = entriesOf(treeMenu("collection", [{ id: "E:/", name: "USB" }])).find((e) => e.label === "Export Playlist");
+    expect(row).toMatchObject({ submenu: true, items: [{ label: "USB", action: "exportTo:E:/" }] });
+    expect(entriesOf(treeMenu("collection")).find((e) => e.label === "Export Playlist")).not.toHaveProperty("items");
+  });
+
+  it("leaves Sort Items out of an empty folder's menu rather than greying it", () => {
+    const empty = treeMenu("folder", [], false);
+    expect(entriesOf(empty).map((e) => e.label)).not.toContain("Sort Items");
+    // Its separator goes with it: Delete Folder and Add To Shortcut keep one
+    // separator between them, not two.
+    const at = empty.findIndex((row) => row !== SEPARATOR && row.label === "Delete Folder");
+    expect(empty.slice(at + 1, at + 3)).toEqual([SEPARATOR, { label: "Add To Shortcut", action: "addToShortcut" }]);
+    const full = entriesOf(treeMenu("folder")).find((e) => e.label === "Sort Items");
+    expect(full?.action).toBe("sortItems");
+    expect(enabled(full ?? { label: "", action: null }, OPEN)).toBe(true);
   });
 
   it("is rekordbox's own list over a playlist, in its own order, less the cloud", () => {
@@ -359,7 +395,7 @@ describe("the Explorer's track menu, against rekordbox's", () => {
 });
 
 describe("deckMenu", () => {
-  const state = { waveformColor: "3band" as const, beatCount: "position" as const, waveformClick: true };
+  const state = { waveformColor: "3band" as const, beatCount: "position" as const, waveformClick: true, activeLoopPlayback: false };
 
   it("is rekordbox's player menu, top to bottom, with its greyed entries", () => {
     const labels = entriesOf(deckMenu(state)).map((e) => e.label);
@@ -370,7 +406,8 @@ describe("deckMenu", () => {
     const context = { inPlaylist: false, hasFile: true, readOnly: false };
     const live = entriesOf(deckMenu(state)).filter((e) => enabled(e, context)).map((e) => e.label);
     expect(live).toEqual([
-      "Change waveform color", "Analyze Track", "Beat Count Display", "Click on the waveform for PLAY and CUE",
+      "Change waveform color", "Analyze Track", "Beat Count Display", "Active Loop Playback",
+      "Click on the waveform for PLAY and CUE",
     ]);
   });
 
@@ -383,6 +420,8 @@ describe("deckMenu", () => {
       .toEqual(["Count to the next MEMORY CUE (Beats)"]);
     expect(entriesOf(items("Click on the waveform for PLAY and CUE")).filter((e) => e.checked).map((e) => e.label))
       .toEqual(["Disable"]);
+    expect(entriesOf(items("Active Loop Playback")).filter((e) => e.checked).map((e) => e.label))
+      .toEqual(["Off"]);
   });
 
   it("offers Analyze Track for the loaded track", () => {

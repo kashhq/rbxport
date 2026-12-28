@@ -1,9 +1,11 @@
 //! Writing an `exportLibrary.db`.
 //!
 //! Everything here — the schema, the menu definitions, the colour names — was
-//! transcribed from a real rekordbox-authored export
+//! seeded from a real rekordbox-authored export
 //! (`~/code/cdj3k-emu/tests/fixtures/usb-real.img`), read with
-//! `cargo run -p rbl-onelibrary --example inspect`. None of it is invented.
+//! `cargo run -p rbl-onelibrary --example inspect`. Fresh defaults clear the
+//! reference stick's personal sub-column selection; an explicit choice is
+//! supplied through `StickSettings` instead.
 //!
 //! The reference tables matter more than they look. `menuItem`, `category` and
 //! `sort` are how rekordbox knows which browse columns exist and in what
@@ -18,12 +20,25 @@ use crate::{key, unlock, Error, Result};
 
 use reference::{COLORS, MENU_ITEMS};
 
-/// `dbVersion` written into `property`, as the reference export carries it.
-pub const DB_VERSION: &str = "1000";
+/// `property.dbVersion` written by rekordbox 7.2.19's `initPropertyTable`.
+pub const DB_VERSION: &str = "10000";
+
+/// Other `dbVersion` strings rekordbox writes into `exportLibrary.db`, for
+/// which a sync may rebuild the database when the tables and columns match
+/// [`DB_VERSION`]'s. Earlier RBXport exports used "1000"; retain their
+/// readability without accepting tables or columns the rebuild cannot preserve.
+pub const ALSO_READABLE_DB_VERSIONS: &[&str] = &["1000"];
+
+/// `property.dbVersion` rekordbox 7.3.0 (build 0379) writes alongside its two
+/// extra `property` columns; a sync restores it for that layout.
+pub const DB_VERSION_7_3: &str = "1000";
+
+/// The rekordbox 7.3 `property` table: [`SCHEMA`]'s plus `appName`/`appVersion`.
+const PROPERTY_7_3: &str = "CREATE TABLE property(deviceName varchar, dbVersion varchar, numberOfContents integer, createdDate varchar, backGroundColorType integer, myTagMasterDBID integer, appName varchar, appVersion varchar)";
 
 /// The schema, verbatim from a real export. Twenty-two tables, several of
 /// which stay empty but must exist.
-const SCHEMA: &[&str] = &[
+pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE album(album_id integer primary key, name varchar, artist_id integer, image_id integer, isComplation integer, nameForSearch varchar)",
     "CREATE TABLE artist(artist_id integer primary key, name varchar, nameForSearch varchar)",
     "CREATE TABLE category(category_id integer primary key, menuItem_id integer, sequenceNo integer, isVisible integer)",
@@ -125,7 +140,7 @@ pub const SORTS: &[(i64, i64, i64, i64, i64)] = &[
     (4, 5, 5, 1, 0),
     (5, 6, 6, 1, 0),
     (6, 1, 0, 0, 0),
-    (7, 21, 0, 0, 1),
+    (7, 21, 0, 0, 0),
     (8, 14, 0, 0, 0),
     (9, 8, 0, 0, 0),
     (10, 9, 0, 0, 0),
@@ -205,6 +220,9 @@ pub struct Builder {
     /// Carried from the settings into `property` when the database is
     /// finished; never interpreted here.
     background_color_type: i64,
+    /// The rekordbox 7.3 `property` columns and values to restore, if the
+    /// source database had them.
+    property_7_3: Option<crate::settings::PropertyMetadata73>,
 }
 
 impl Builder {
@@ -236,6 +254,10 @@ impl Builder {
         conn.execute_batch("BEGIN IMMEDIATE")?;
 
         for statement in SCHEMA {
+            let statement = match settings.property_7_3 {
+                Some(_) if statement.starts_with("CREATE TABLE property(") => PROPERTY_7_3,
+                _ => statement,
+            };
             conn.execute(statement, [])?;
         }
         for (id, kind, name) in MENU_ITEMS {
@@ -276,7 +298,7 @@ impl Builder {
             )?;
         }
 
-        Ok(Self { conn, staged, target: path.to_owned(), tracks: 0, background_color_type: settings.background_color_type })
+        Ok(Self { conn, staged, target: path.to_owned(), tracks: 0, background_color_type: settings.background_color_type, property_7_3: settings.property_7_3.clone() })
     }
 
     /// Adds a lookup row and returns its id, reusing one that already matches.
@@ -287,10 +309,11 @@ impl Builder {
             return Ok(0);
         }
         let (table, id_column) = (table.name(), table.id_column());
+        let unillustrated = if table == "album" { " AND image_id IS NULL" } else { "" };
         let existing: Option<i64> = self
             .conn
             .query_row(
-                &format!("SELECT {id_column} FROM {table} WHERE name = ?1"),
+                &format!("SELECT {id_column} FROM {table} WHERE name = ?1{unillustrated}"),
                 params![name],
                 |r| r.get(0),
             )
@@ -359,9 +382,15 @@ impl Builder {
             ],
         )?;
         self.conn.execute(
-            "UPDATE content SET discNo=?2,bitDepth=?3,djPlayCount=?4,analysedBits=?5,isHotCueAutoLoadOn=?6,dateCreated=?7,isrc=?8,fileType=?9 WHERE content_id=?1",
+            "UPDATE content SET discNo=?2,bitDepth=?3,djPlayCount=?4,analysedBits=?5,isHotCueAutoLoadOn=?6,dateCreated=?7,isrc=?8,fileType=?9,contentLink=?10 WHERE content_id=?1",
             params![track.content_id,track.metadata.disc_number,track.metadata.bit_depth,track.metadata.play_count,
-                track.metadata.analysed & !64,track.metadata.hot_cue_auto_load,track.metadata.date_created,track.metadata.isrc,track.file_type],
+                // The device export row keeps only the low six flags:
+                // rekordbox 7.2.19 export_track_data_to_db, 0x1009b84f8.
+                track.metadata.analysed & 0x3f,track.metadata.hot_cue_auto_load,track.metadata.date_created,track.metadata.isrc,track.file_type,
+                // rekordbox reads the analysis flags here as whether the
+                // stick's analysis is its own version's (#640); an unknown
+                // link stays empty, as it always was.
+                (track.metadata.content_link != 0).then_some(track.metadata.content_link)],
         )?;
         self.tracks += 1;
         Ok(())
@@ -383,6 +412,17 @@ impl Builder {
             params![id, seq, name, parent, i64::from(folder)],
         )?;
         Ok(())
+    }
+
+    pub fn set_playlist_image(&mut self, playlist: u32, image: u32) -> Result<()> {
+        self.conn.execute("UPDATE playlist SET image_id=?2 WHERE playlist_id=?1", params![playlist, image])?;
+        Ok(())
+    }
+
+    /// Add a distinct album row for a retained cover, even if another album shares its name.
+    pub fn add_album_with_image(&mut self, name: &str, image: u32) -> Result<i64> {
+        self.conn.execute("INSERT INTO album (name, image_id) VALUES (?1, ?2)", params![name, image])?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Places a track in a playlist. `seq` is one-based.
@@ -428,20 +468,31 @@ impl Builder {
 
     /// Carry format-specific cue fields without guessing their encoding. Track IDs
     /// remain stable; records for deliberately removed tracks are omitted.
-    pub fn preserve_cues(&mut self, source: &Path) -> Result<()> {
-        let db = crate::ExportLibrary::open_read_only(source)?;
-        let mut stmt = db.connection().prepare("SELECT * FROM cue ORDER BY cue_id")?;
+    ///
+    /// Querying and decoding the old database is a read of the device
+    /// ([`CarryCuesError::Read`]); checking the new database and inserting a
+    /// carried row is a write ([`CarryCuesError::Write`]). The caller opens
+    /// `source` from a private copy: opening a WAL-mode catalog in place lets
+    /// SQLite create `-wal` and `-shm` files on the device.
+    pub fn preserve_cues(&mut self, source: &crate::ExportLibrary) -> std::result::Result<(), CarryCuesError> {
+        use CarryCuesError::{Read, Write};
+        let mut stmt = source.connection().prepare("SELECT * FROM cue ORDER BY cue_id").map_err(|e| Read(e.into()))?;
         let columns = stmt.column_names().iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect::<Vec<_>>();
         let placeholders = vec!["?"; columns.len()].join(",");
         let insert = format!("INSERT INTO cue ({}) VALUES ({placeholders})", columns.join(","));
-        let content_column = stmt.column_index("content_id")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let content: i64 = row.get(content_column)?;
-            let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM content WHERE content_id=?1)", [content], |r| r.get(0))?;
+        let content_column = stmt.column_index("content_id").map_err(|e| Read(e.into()))?;
+        let mut rows = stmt.query([]).map_err(|e| Read(e.into()))?;
+        while let Some(row) = rows.next().map_err(|e| Read(e.into()))? {
+            let content: i64 = row.get(content_column).map_err(|e| Read(e.into()))?;
+            let exists: bool = self.conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM content WHERE content_id=?1)", [content], |r| r.get(0))
+                .map_err(|e| Write(e.into()))?;
             if exists {
-                let values = (0..columns.len()).map(|i| row.get::<_,rusqlite::types::Value>(i)).collect::<std::result::Result<Vec<_>,_>>()?;
-                self.conn.execute(&insert, rusqlite::params_from_iter(values))?;
+                let values = (0..columns.len())
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| Read(e.into()))?;
+                self.conn.execute(&insert, rusqlite::params_from_iter(values)).map_err(|e| Write(e.into()))?;
             }
         }
         Ok(())
@@ -449,7 +500,22 @@ impl Builder {
 
     /// Replace this selected track's cues after carrying device-only rows.
     pub fn replace_cues(&mut self, content: i64, cues: &[rbl_anlz::cues::ExportCue]) -> Result<()> {
-        self.conn.execute("DELETE FROM cue WHERE content_id=?1", [content])?;
+        self.replace_cues_preserving(content, cues.iter(), &std::collections::BTreeSet::new())
+    }
+
+    /// Keep the original rows used by Hot Cue Banks and write the remaining
+    /// Collection cues. The caller has already matched each protected row.
+    pub fn replace_cues_preserving<'a>(
+        &mut self, content: i64, cues: impl Iterator<Item = &'a rbl_anlz::cues::ExportCue>,
+        retained: &std::collections::BTreeSet<i64>,
+    ) -> Result<()> {
+        if retained.is_empty() {
+            self.conn.execute("DELETE FROM cue WHERE content_id=?1", [content])?;
+        } else {
+            let placeholders = vec!["?"; retained.len()].join(",");
+            let params = rusqlite::params_from_iter(std::iter::once(content).chain(retained.iter().copied()));
+            self.conn.execute(&format!("DELETE FROM cue WHERE content_id=? AND cue_id NOT IN ({placeholders})"), params)?;
+        }
         for cue in cues {
             self.conn.execute(
                 "INSERT INTO cue (content_id,kind,colorTableIndex,cueComment,isActiveLoop,beatLoopNumerator,beatLoopDenominator,inUsec,outUsec,in150FramePerSec,out150FramePerSec)
@@ -471,6 +537,31 @@ impl Builder {
         Ok(())
     }
 
+    pub fn add_recommendation(&mut self, first: u32, second: u32, rating: Option<i64>, created: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO recommendedLike (content_id_1, content_id_2, rating, createdDate) VALUES (?1,?2,?3,?4)",
+            params![first, second, rating, created],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_hot_cue_bank(&mut self, id: u32, position: Option<i64>, name: Option<&str>, image: Option<i64>, attribute: Option<i64>, parent: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hotCueBankList (hotCueBankList_id, sequenceNo, name, image_id, attribute, hotCueBankList_id_parent)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id, position, name, image, attribute, parent],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_hot_cue_bank_entry(&mut self, bank: u32, cue: i64, position: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hotCueBankList_cue (hotCueBankList_id, cue_id, sequenceNo) VALUES (?1,?2,?3)",
+            params![bank, cue, position],
+        )?;
+        Ok(())
+    }
+
     /// Writes the property row and closes the database.
     ///
     /// `created` is a date, `YYYY-MM-DD`, which is what the reference export
@@ -479,29 +570,62 @@ impl Builder {
     /// `my_tag_master_db_id` is the number `exportExt.pdb` carries for the
     /// tags; the two files agree on it.
     pub fn finish(self, device_name: &str, created: &str, my_tag_master_db_id: u32) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO property
-                (deviceName, dbVersion, numberOfContents, createdDate,
-                 backGroundColorType, myTagMasterDBID)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![device_name, DB_VERSION, self.tracks, created, self.background_color_type, my_tag_master_db_id],
-        )?;
+        match &self.property_7_3 {
+            None => self.conn.execute(
+                "INSERT INTO property
+                    (deviceName, dbVersion, numberOfContents, createdDate,
+                     backGroundColorType, myTagMasterDBID)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![device_name, DB_VERSION, self.tracks, created, self.background_color_type, my_tag_master_db_id],
+            )?,
+            Some(meta) => self.conn.execute(
+                "INSERT INTO property
+                    (deviceName, dbVersion, numberOfContents, createdDate,
+                     backGroundColorType, myTagMasterDBID, appName, appVersion)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![device_name, DB_VERSION_7_3, self.tracks, created, self.background_color_type, my_tag_master_db_id,
+                    meta.app_name, meta.app_version],
+            )?,
+        };
         // A stick must not be left with pages only in the WAL: a device that
         // does not replay it would read a database missing everything written.
         self.conn.execute_batch("COMMIT")?;
         drop(self.conn);
-        // Each step says what it was doing: "Operation not supported" alone
-        // does not tell a flush from a rename (#122, #283).
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.staged)
-            .and_then(|file| rbl_core::durable::flush(&file))
-            .map_err(|e| std::io::Error::new(e.kind(), format!("could not flush the new database: {e}")))?;
+        flush_staged_database(&self.staged, rbl_core::durable::flush)?;
         rbl_core::durable::persist_new(self.staged, &self.target)
             .map_err(|e| std::io::Error::new(e.kind(), format!("could not move the new database into place: {e}")))?;
         rbl_core::durable::sync_dir(self.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         Ok(())
     }
+}
+
+/// Why carrying the old database's cues into a new one failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CarryCuesError {
+    /// The old database could not be opened, queried or decoded.
+    #[error("{0}")]
+    Read(Error),
+    /// The new database refused a row.
+    #[error("{0}")]
+    Write(Error),
+}
+
+fn flush_staged_database(
+    path: &Path,
+    flush: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("could not reopen the new database for writing: {error}"),
+            )
+        })?;
+    flush(&file).map_err(|error| {
+        std::io::Error::new(error.kind(), format!("could not flush the new database: {error}"))
+    })
 }
 
 /// The lookup tables a track refers to.
@@ -536,5 +660,33 @@ impl LookupTable {
             Self::Label => "label_id",
             Self::Key => "key_id",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn distinguishes_reopening_from_flushing_the_staged_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("exportLibrary.db");
+        let raw = std::fs::OpenOptions::new().write(true).open(&staged).unwrap_err();
+        let reopened = super::flush_staged_database(&staged, |_| panic!("no writable file to flush"))
+            .unwrap_err();
+
+        std::fs::write(&staged, b"staged database").unwrap();
+        let flushed = super::flush_staged_database(&staged, |file| {
+            assert!(file.metadata()?.is_file());
+            Err(std::io::Error::from_raw_os_error(raw.raw_os_error().unwrap()))
+        })
+        .unwrap_err();
+
+        assert_eq!(reopened.kind(), raw.kind());
+        assert_eq!(flushed.kind(), raw.kind());
+        assert_eq!(flushed.to_string(), format!("could not flush the new database: {raw}"));
+        assert_eq!(
+            reopened.to_string(),
+            format!("could not reopen the new database for writing: {raw}")
+        );
     }
 }

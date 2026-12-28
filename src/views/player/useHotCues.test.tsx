@@ -59,6 +59,10 @@ function stubBackend(): Backend {
         sent.push(`delete:${cue}`);
         return Promise.resolve();
       },
+      clearDuplicateHotCue: (track: string, letter: string, expected: string[]) => {
+        sent.push(`clear:${track}:${letter}:${expected.join(",")}`);
+        return Promise.resolve();
+      },
       moveHotCue: (cue: string, letter: string) => {
         sent.push(`slot:${cue}:${letter}`);
         return Promise.resolve();
@@ -237,6 +241,20 @@ describe("calling a set pad with Q on", () => {
     expect(transport).toEqual(["seek:0.5", "play"]);
   });
 
+  it("updates Smart Cue at launch, including a quantized call", () => {
+    const onLaunch = vi.fn();
+    let commit: (() => void) | undefined;
+    mount({
+      cues, positionSeconds: () => 1.2, quantiseTo: GRID, playing: () => true, onLaunch,
+      jumpAt: (_at, _to, _from, _wrap, _loop, launch) => { commit = launch; },
+    });
+    act(() => pads.press("A"));
+    expect(onLaunch).not.toHaveBeenCalled();
+    act(() => commit?.());
+    expect(onLaunch).toHaveBeenCalledExactlyOnceWith(cues[0]);
+    expect(sent).toEqual([]);
+  });
+
   describe("inside a playing one-beat loop", () => {
     // rekordbox 7.2.19: doHotCueLaunch leaves the loop at the press
     // (CueBehavior::doExitLoop @0x102b1b9bc) and WithWait fires no later
@@ -296,6 +314,14 @@ describe("calling a hot cue saved as a loop", () => {
     expect(transport).toEqual(["loop:22.312-22.997", "seek:22.312", "play"]);
   });
 
+  it("updates Smart Cue for a saved loop without changing its record", () => {
+    const onLaunch = vi.fn();
+    mount({ cues: [loopB], setLoop, onLaunch });
+    act(() => pads.press("B"));
+    expect(onLaunch).toHaveBeenCalledExactlyOnceWith(loopB);
+    expect(sent).toEqual([]);
+  });
+
   it("does the same on a playing deck with Q off", async () => {
     mount({ cues: [loopB], positionSeconds: () => 1, setLoop, playing: () => true, quantiseTo: null });
     act(() => pads.press("B"));
@@ -348,6 +374,21 @@ describe("clearing a pad", () => {
     expect(sent).toEqual(["delete:cue-a"]);
     // A clear is not a call: the deck neither moves nor starts.
     expect(transport).toEqual([]);
+  });
+
+  it("clears both rows in one action when an imported slot contains duplicates", async () => {
+    mount({ cues: [hot("old-a", "A", 20_000), hot("extra-a", "A", 30_000), hot("cue-b", "B", 40_000)] });
+    act(() => pads.clear("A"));
+    await settle();
+    expect(sent).toEqual(["clear:track-1:A:old-a,extra-a"]);
+    expect(transport).toEqual([]);
+  });
+
+  it("keeps exact deletion when a later duplicate row cannot be addressed", async () => {
+    mount({ cues: [hot("old-a", "A", 20_000), hot("", "A", 30_000)] });
+    act(() => pads.clear("A"));
+    await settle();
+    expect(sent).toEqual(["delete:old-a"]);
   });
 
   it("does nothing for an empty pad", async () => {
@@ -405,4 +446,95 @@ describe("dragging a cue to another slot", () => {
     await settle();
     expect(sent).toEqual([]);
   });
+});
+
+describe("pressing an empty pad with a loop playing (#554)", () => {
+  // [UNKNOWN] rekordbox's stored row for a hot loop was not observed on the
+  // rig; these values pin the memory-loop shape (InMsec, OutMsec) that
+  // rekordbox 7.2.19 `eventMemoryCue` stores, in a hot slot.
+  it("stores the loop as a hot loop in that slot, not a plain cue", async () => {
+    const loops: string[] = [];
+    __setBackend({
+      edits: {
+        addCue: (...a: unknown[]) => { sent.push(`add:${String(a[2])}`); return Promise.resolve("c"); },
+        addLoop: (track: string, kind: CueKind, inMs: number, outMs: number, beats?: number) => {
+          const slot = typeof kind === "string" ? kind : kind.hot;
+          loops.push(`loop:${track}:${slot}:${inMs}-${outMs}:${beats ?? "-"}`);
+          return Promise.resolve("l");
+        },
+      },
+    } as unknown as Backend);
+    mount({ positionSeconds: () => 1.7, activeLoop: () => ({ inSeconds: 1.0, outSeconds: 3.0 }) });
+    act(() => pads.press("C"));
+    await settle();
+    expect(loops).toEqual(["loop:track-1:C:1000-3000:-"]);
+    expect(sent).toEqual([]);
+  });
+
+  it("carries the Auto Beat Loop length", async () => {
+    const loops: string[] = [];
+    __setBackend({
+      edits: {
+        addLoop: (_t: string, _k: CueKind, inMs: number, outMs: number, beats?: number) => {
+          loops.push(`${inMs}-${outMs}:${beats}`);
+          return Promise.resolve("l");
+        },
+      },
+    } as unknown as Backend);
+    mount({
+      activeLoop: () => ({ inSeconds: 2, outSeconds: 4 }), beatLoopBeats: () => 4,
+    });
+    act(() => pads.press("A"));
+    await settle();
+    expect(loops).toEqual(["2000-4000:4"]);
+  });
+
+  it("sets a plain cue when no loop is playing", async () => {
+    mount({ positionSeconds: () => 1, activeLoop: () => null });
+    act(() => pads.press("A"));
+    await settle();
+    expect(sent).toEqual(["add:track-1:A:1000"]);
+  });
+});
+
+it("refuses cue writes for device and loose file identities but still calls their cues", async () => {
+  mount({ trackId: "file:/fixture/device.wav", cues: [hot("foreign", "A", 1200)] });
+  expect(pads.canEdit).toBe(false);
+  act(() => { pads.press("E"); pads.clear("A"); pads.move("A", "B"); pads.press("A"); });
+  await settle();
+  expect(sent).toEqual([]);
+  expect(transport).toEqual(["seek:1.2", "play"]);
+});
+
+
+it("old rejection does not report on a replacement track", async () => {
+  let rejectOld: (error: Error) => void = () => {};
+  const onError = vi.fn();
+  __setBackend({ edits: { addCue: (id: string) => {
+    sent.push(id);
+    return new Promise<string>((_, reject) => { rejectOld = reject; });
+  } } } as unknown as Backend);
+  mount({ trackId: "generated-owner-A", onError });
+  act(() => pads.press("A"));
+  await settle();
+  mount({ trackId: "generated-owner-B", onError });
+  await act(async () => { rejectOld(new Error("old A write refused")); await Promise.resolve(); });
+  expect(sent).toEqual(["generated-owner-A"]);
+  expect(onError).not.toHaveBeenCalled();
+});
+
+it("a pending prior track does not drop the new track press", async () => {
+  let finishOld: (id: string) => void = () => {};
+  __setBackend({ edits: { addCue: (id: string) => {
+    sent.push(id);
+    return id === "generated-owner-A" ? new Promise<string>(resolve => { finishOld = resolve; }) : Promise.resolve("new B cue");
+  } } } as unknown as Backend);
+  mount({ trackId: "generated-owner-A" });
+  act(() => pads.press("A"));
+  await settle();
+  mount({ trackId: "generated-owner-B" });
+  act(() => pads.press("A"));
+  await settle();
+  try { expect(sent).toEqual(["generated-owner-A", "generated-owner-B"]); }
+  finally { await act(async () => { finishOld("old A cue"); await Promise.resolve(); }); }
 });

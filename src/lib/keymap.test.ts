@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 
+import { PERFORMANCE_KEYMAP } from "./fixtures/performanceKeymap";
 import { KEYMAP, KEYMAP_GROUPS, keyForPlatform } from "./keymap";
+import reference from "./keymap-reference.fixture.json";
 import { BINDINGS } from "./shortcuts";
 import { rowsFor } from "@/views/settings/KeyboardPane";
 
 describe("the Export key map", () => {
+  it("preserves every original row, key and group order through compact storage", () => {
+    expect(KEYMAP_GROUPS.map(group => [group, KEYMAP[group]])).toEqual(reference);
+  });
   it("has the ten groups the pane lists, in its order", () => {
     expect([...KEYMAP_GROUPS]).toEqual([
       "Browse", "Player A", "Player B", "General", "File", "View", "Track", "Playlist", "Help", "Link Export",
@@ -33,10 +38,14 @@ describe("the Export key map", () => {
   });
 
   it("every binding that names a command names one that exists", () => {
-    const ids = new Set(Object.values(KEYMAP).flat().map((r) => r.id));
+    const exportIds = new Set(Object.values(KEYMAP).flat().map((r) => r.id));
+    const performanceIds = new Set(PERFORMANCE_KEYMAP.map((r) => r.id));
     for (const binding of BINDINGS) {
-      if (binding.command !== undefined) expect(ids.has(binding.command), binding.label).toBe(true);
-      else if (!binding.alias) expect(binding.pane, `${binding.label} needs a pane`).toBeDefined();
+      if (binding.command !== undefined) {
+        if (exportIds.has(binding.command)) continue;
+        expect(performanceIds.has(binding.command), binding.label).toBe(true);
+      }
+      if (!binding.alias) expect(binding.pane, `${binding.label} needs a pane`).toBeDefined();
     }
   });
 
@@ -84,12 +93,20 @@ describe("the Export key map", () => {
     expect(browse.find((r) => r.label === "Search for tracks in the track list")?.built).toBe(true);
     expect(browse.find((r) => r.label === "Select All")).toMatchObject({ key: "command + A", built: true });
     expect(rowsFor("Help", false)).toEqual([]);
-    // Playlist holds rekordbox's Renumber Track Order: live, unbound, and
-    // assignable, as rekordbox lists it.
-    expect(rowsFor("Playlist", true)).toEqual([
+    // Playlist holds rekordbox's Sort Items and Renumber Track Order, in
+    // its order: live, unbound, and assignable, as rekordbox lists them.
+    expect(rowsFor("Playlist", true).filter(row => ["500d", "500e"].includes(row.id))).toEqual([
+      { id: "500d", label: "Sort Items", key: null, built: true, bindingId: "sortItems", changed: false },
       { id: "500e", label: "Renumber Track Order", key: null, built: true, bindingId: "renumberTrackOrder", changed: false },
     ]);
-    expect(rowsFor("Playlist", false, { renumberTrackOrder: { key: "r", metaKey: true, altKey: true } })[0])
+    expect(rowsFor("Playlist", false, { renumberTrackOrder: { key: "r", metaKey: true, altKey: true } }).find(row => row.id === "500e"))
       .toMatchObject({ key: "alt + ctrl + R", changed: true });
   });
+});
+
+
+it("exposes established native commands as configurable unbound Keyboard rows", () => {
+  expect(rowsFor("Track", true).find(row => row.id === "4012")).toMatchObject({ bindingId: "analysisLockOn", key: null, built: true });
+  expect(rowsFor("Playlist", true).find(row => row.id === "5009")).toMatchObject({ bindingId: "importPlaylist", key: null, built: true });
+  expect(rowsFor("Playlist", true, { importPlaylist: { key: "i", altKey: true } }).find(row => row.id === "5009")).toMatchObject({ bindingId: "importPlaylist", key: "option + I", built: true });
 });

@@ -1,3 +1,4 @@
+import { useReportWindow } from "@/store/useReportWindow";
 import type { VuDisplay } from "@/lib/vuMeter";
 /**
  * The Preferences window.
@@ -20,22 +21,23 @@ import {
   PrefKeyboardIcon, PrefViewIcon,
   LinkIcon,
 } from "@/components/icons";
-import { getBackend } from "@/ipc/client";
+import { useTranslation } from "@/i18n";
 import { ReportBug } from "@/views/report/ReportBug";
 import type { LibrarySummary, Limiter } from "@/ipc/types";
 import { usePreferencesContext } from "@/store/usePreferences";
 import type { PreferencePane } from "@/lib/preferences";
 import { startWindowDrag, toggleWindowMaximise } from "@/lib/windowDrag";
 import { AboutPane } from "./AboutPane";
-import { AdvancedPane, ADVANCED_TABS, type AdvancedTab } from "./AdvancedPane";
+import { AdvancedPane, ADVANCED_SECTIONS, ADVANCED_TABS, type AdvancedTab } from "./AdvancedPane";
 import { AnalysisPane, ANALYSIS_TABS, type AnalysisTab } from "./AnalysisPane";
 import { AudioPane, AUDIO_TABS, type AudioTab } from "./AudioPane";
 import { DjSystemPane, DJ_SYSTEM_TABS, type DjSystemTab } from "./DjSystemPane";
 import { KeyboardPane } from "./KeyboardPane";
 import { USB_EXPORT_SECTIONS, UsbExportPane } from "./UsbExportPane";
 import { BackupsPane } from "./BackupsPane";
-import { ArchiveRestore, RefreshCw } from "lucide-react";
+import { ArchiveRestore, FolderSymlink, RefreshCw } from "lucide-react";
 import { LinkPane } from "./LinkPane";
+import { PathMappings } from "./PathMappings";
 import { RekordboxPane } from "./RekordboxPane";
 import styles from "./Preferences.module.css";
 import { Button } from "./controls";
@@ -45,17 +47,21 @@ import { ViewPane, VIEW_TABS, type ViewTab } from "./ViewPane";
  * The sidebar, in the capture's order and wording, less PLAN and CLOUD, and
  * with About at the end — ours, for the version and the update check.
  */
-export type Pane = "view" | "audio" | "analysis" | "djSystem" | "link" | "keyboard" | "advanced" | "backups" | "usbExport" | "rekordbox" | "about";
+export type Pane = "view" | "audio" | "analysis" | "djSystem" | "link" | "keyboard" | "advanced" | "backups" | "usbExport" | "rekordbox" | "pathMappings" | "about";
 
 /** A place in Preferences that opens a pane at one of its sections. */
-type SectionTarget = "usbExportSync" | "usbExportImport";
+type SectionTarget = "usbExportSync" | "usbExportImport" | "colorNames";
 
 export type PreferencesTarget = Pane | "libraryProtection" | SectionTarget;
 
-/** The pane each section target opens, and the id of the section it scrolls to. */
-const SECTION_TARGETS: Record<SectionTarget, { pane: Pane; section: string }> = {
+/**
+ * The pane each section target opens, the Advanced tab it is on (where it
+ * is under Advanced), and the id of the section it scrolls to.
+ */
+const SECTION_TARGETS: Record<SectionTarget, { pane: Pane; section: string; advanced?: AdvancedTab }> = {
   usbExportSync: { pane: "usbExport", section: USB_EXPORT_SECTIONS.sync },
   usbExportImport: { pane: "usbExport", section: USB_EXPORT_SECTIONS.import },
+  colorNames: { pane: "advanced", section: ADVANCED_SECTIONS.color, advanced: "browse" },
 };
 
 const isSectionTarget = (value: string | undefined): value is SectionTarget =>
@@ -83,6 +89,7 @@ const PANES: readonly { id: Pane; label: string; Icon: ComponentType<SVGProps<SV
   { id: "keyboard", label: "Keyboard", Icon: PrefKeyboardIcon },
   { id: "advanced", label: "Advanced", Icon: PrefAdvancedIcon },
   { id: "rekordbox", label: "Rekordbox", Icon: RefreshCw },
+  { id: "pathMappings", label: "Path Mappings", Icon: FolderSymlink },
   { id: "link", label: "PRO DJ LINK", Icon: LinkIcon },
   { id: "usbExport", label: "USB Export", Icon: UsbStickIcon },
   { id: "backups", label: "Backups", Icon: ArchiveRestore },
@@ -163,23 +170,24 @@ export function Preferences({
       setTabs((current) => ({ ...current, advanced: "browse" }));
       setQuery("");
     }
+    const advanced = isSectionTarget(initialPane) ? SECTION_TARGETS[initialPane].advanced : undefined;
+    if (advanced) {
+      setTabs((current) => ({ ...current, advanced }));
+      setQuery("");
+    }
   }, [initialPane]);
   const [tabs, setTabs] = useState<Tabs>(FIRST_TABS);
   const [query, setQuery] = useState("");
-  const { reset } = usePreferencesContext();
-  const [reportOpen, setReportOpen] = useState(false);
-  const openReport = () => {
-    void getBackend().then((backend) => backend.openReportWindow()).then((opened) => {
-      if (!opened) setReportOpen(true);
-    });
-  };
+  const t = useTranslation();
+  const { reset, preferences } = usePreferencesContext();
+  const { reportOpen, openReport, closeReport } = useReportWindow();
 
   useEffect(() => {
     // Focus the window so Escape reaches it and a reader lands inside.
     if (!reportOpen) window_.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (reportOpen) setReportOpen(false);
+        if (reportOpen) closeReport();
         else onClose();
       }
     };
@@ -187,7 +195,7 @@ export function Preferences({
     return () => {
       window.removeEventListener("keydown", onKey);
     };
-  }, [onClose, reportOpen]);
+  }, [onClose, reportOpen, closeReport]);
 
   // A section target lands on its section, once its pane is the one shown.
   useLayoutEffect(() => {
@@ -195,7 +203,7 @@ export function Preferences({
     const { pane: target, section } = SECTION_TARGETS[initialPane];
     if (pane !== target) return;
     scroller.current?.querySelector(`#${section}`)?.scrollIntoView({ block: "start" });
-  }, [initialPane, pane]);
+  }, [initialPane, pane, tabs.advanced]);
 
   // The search box narrows the pane to the sections that mention the words
   // typed. The sections' own text is the index: every label in them is what
@@ -298,7 +306,7 @@ export function Preferences({
               : pane === "audio"
                 ? tabStrip(AUDIO_TABS, tabs.audio, (audio) => setTabs((t) => ({ ...t, audio })))
                 : pane === "analysis"
-                  ? tabStrip(ANALYSIS_TABS, tabs.analysis, (analysis) => setTabs((t) => ({ ...t, analysis })))
+                  ? tabStrip(ANALYSIS_TABS.map(tab => ({ ...tab, label: t(tab.label) })), tabs.analysis, (analysis) => setTabs((t) => ({ ...t, analysis })))
                   : pane === "djSystem"
                     ? tabStrip(DJ_SYSTEM_TABS, tabs.djSystem, (djSystem) => setTabs((t) => ({ ...t, djSystem })))
                     : pane === "advanced"
@@ -332,6 +340,11 @@ export function Preferences({
                   <BackupsPane />
                 ) : pane === "rekordbox" ? (
                   <RekordboxPane />
+                ) : pane === "pathMappings" ? (
+                  <PathMappings
+                    readOnly={(summary?.readOnly ?? false) || preferences.advanced.protectLibrary}
+                    protectedLibrary={preferences.advanced.protectLibrary}
+                  />
                 ) : pane === "about" ? (
                   <AboutPane />
                 ) : (
@@ -356,7 +369,7 @@ export function Preferences({
           {body}
         </div>
       )}
-      {reportOpen ? <ReportBug onClose={() => setReportOpen(false)} /> : null}
+      {reportOpen ? <ReportBug onClose={closeReport} /> : null}
     </>
   );
 }

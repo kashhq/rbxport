@@ -237,34 +237,26 @@ export function detailWaveWindow(
   };
 }
 
-/**
- * Clock correction for an analysis waveform whose first attack includes an
- * encoder's leading samples while the beat grid and decoder do not.
- *
- * Only infer it for the unambiguous start-of-file case: a near-zero first
- * beat and a short run of genuinely silent waveform columns followed by an
- * attack. The column timestamp is its centre, not its left edge. Tracks with
- * an intro before their first beat deliberately return zero.
- */
-export function detailWaveOriginMs(
-  firstBeatMs: number | undefined,
-  bytes: Uint8Array,
-  stride: number,
-): number {
-  if (firstBeatMs === undefined || firstBeatMs < 0 || firstBeatMs > 100 || stride <= 0) return 0;
-  const columns = Math.floor(bytes.length / stride);
-  let first = -1;
-  for (let column = 0; column < Math.min(columns, 16); column += 1) {
-    const at = column * stride;
-    if (bytes.subarray(at, at + stride).some((value) => value !== 0)) {
-      first = column;
-      break;
+/** Timing of the first audible source sample in a 1 ms stereo peak envelope. */
+export function pcmOpeningAttackMs(bytes: Uint8Array): number | null {
+  const peaks = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let at = 0; at + 8 <= bytes.length; at += 8) {
+    for (let sample = at; sample < at + 8; sample += 2) {
+      // Ignore sample-level decoder noise below about -60 dBFS.
+      if (Math.abs(peaks.getInt16(sample, true)) >= 32) return at / 8 + 0.5;
     }
   }
-  if (first <= 0) return 0;
-  const attackMs = (first + 0.5) / DETAIL_WAVE_COLUMNS_PER_SECOND * 1000;
-  const correction = attackMs - firstBeatMs;
-  return correction > 0 && correction <= 50 ? correction : 0;
+  return null;
+}
+
+/** Correct only a short leading delay corroborated by decoded audio. A
+ * detail-tag point covers a whole bin, so clocks within one half-bin and
+ * one half-PCM bucket already agree. The editable beat grid has no role. */
+export function detailWaveOriginMs(tagAttackMs: number, sourceAttackMs: number | null): number {
+  if (sourceAttackMs === null) return 0;
+  const correction = tagAttackMs - sourceAttackMs;
+  const tolerance = 500 / DETAIL_WAVE_COLUMNS_PER_SECOND + 0.5;
+  return correction > tolerance && correction <= 50 ? correction : 0;
 }
 
 /**
@@ -648,6 +640,24 @@ function msAtStepIndex(times: Uint32Array, index: number): number {
   return from + (index - at) * (to - from);
 }
 
+/** Move a position by signed grid beats without losing its fractional-beat phase. */
+export function shiftByGridBeats(grid: BeatGrid, ms: number, beats: number): number | null {
+  const index = stepIndexAt(grid.times, ms);
+  return index === null ? null : msAtStepIndex(grid.times, index + beats);
+}
+
+/** Move an active loop and the head together; reject out-of-track ranges. */
+export function movedLoopByBeats(
+  grid: BeatGrid, fromMs: number, toMs: number, headMs: number, beats: number, durationMs: number,
+): { fromMs: number; toMs: number; headMs: number } | null {
+  const from = shiftByGridBeats(grid, fromMs, beats);
+  const to = shiftByGridBeats(grid, toMs, beats);
+  const head = shiftByGridBeats(grid, headMs, beats);
+  if (from === null || to === null || head === null || from < 0 || to > durationMs ||
+      to <= from || head < from || head >= to) return null;
+  return { fromMs: from, toMs: to, headMs: head };
+}
+
 /**
  * Where a hot cue called with Q on fires: the first place at or after the
  * playhead that sits at the same point of a quantize step as the cue does.
@@ -820,6 +830,44 @@ export function snapOffset(offset: number, ratio: number): number {
 }
 
 /**
+ * How many device pixels wide rekordbox draws the overview's playhead.
+ *
+ * rekordbox 7.2.19 (macOS arm64) draws it in `WidgetLoudView::drawTextures`
+ * as two one-pixel lines, at the head's place and one device pixel to its
+ * right (`drawVerticalLine` @0x100fd17dc / @0x100fd182c after
+ * `fadd s0, s10, #1.0`), whatever the waveform's colour type (#570).
+ */
+export const OVERVIEW_HEAD_DEVICE_PX = 2;
+
+/**
+ * The overview playhead's width in CSS pixels for a device pixel ratio: two
+ * device pixels, so two CSS pixels at 1x, one at 2x and 1.33 at 1.5x. A 1px
+ * line at 1x was one column the width of each waveform bar, and an RGB
+ * waveform's red bars swallowed the red head (#570).
+ */
+export function overviewHeadWidth(ratio: number): number {
+  const scale = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+  return OVERVIEW_HEAD_DEVICE_PX / scale;
+}
+
+/**
+ * The playhead's width in CSS pixels: whole device pixels, never less than one.
+ *
+ * rekordbox 7.2.14 at 150% scaling draws the detail's playhead as two full
+ * device columns of flat colour, (255, 0, 0) paused and (224, 224, 224)
+ * playing, over the waveform (#393, observed on chris-win11). A 1px CSS line
+ * at 1.5x covers one and a half device pixels, which the compositor spreads
+ * over two columns at three quarters of the colour, (176, 38, 26) for the red
+ * and blended into the waveform under it: the line rekordbox paints solid
+ * reads faint. Rounding the width up to whole device pixels keeps one CSS
+ * pixel at 1x and 2x and gives 1.5x its two solid columns.
+ */
+export function playheadWidth(ratio: number): number {
+  const scale = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+  return Math.max(1, Math.ceil(scale - 1e-9)) / scale;
+}
+
+/**
  * Whether the playhead has run far enough that the layer must be redrawn.
  *
  * The layer reaches half its width either side of the anchor, and the strip
@@ -893,7 +941,9 @@ export function waveSlice(
  * The other two count down to the next memory cue at or after the
  * playhead, in bars and beats or in whole beats, the way a CDJ's count-down
  * does; with no cue ahead there is nothing to count, and nothing is shown.
- * Four beats to the bar, which is what the grid gives.
+ * Four beats to the bar, which is what the grid gives. When rekordbox's Set
+ * 1st Bar moved bar 1 (`firstBarMs`), bars count from that beat and the
+ * beats before it count down to it, -2.2 then -2.1 then -1.4 … -1.1, as rekordbox does.
  */
 export function beatCountText(
   seconds: number,
@@ -903,6 +953,8 @@ export function beatCountText(
   memorySeconds: readonly number[],
   /** The same timestamped grid used to draw the beat lines. */
   grid: BeatGrid = NO_BEATS,
+  /** Where bar 1 starts when Set 1st Bar moved it. */
+  firstBarMs: number | null = null,
 ): string {
   if (!Number.isFinite(seconds)) return "";
   if (mode === "position" && grid.times.length > 0) {
@@ -912,7 +964,14 @@ export function beatCountText(
     // nearest beat. The grid may start after zero or change tempo mid-track.
     const index = grid.times[next] === ms ? next : next - 1;
     const firstNumber = grid.numbers[0] || 1;
-    const ordinal = index + firstNumber - 1;
+    const barStart = firstBarMs === null ? -1 : lowerBound(grid.times, firstBarMs);
+    const fromFirstBar = barStart >= 0 && barStart < grid.times.length;
+    const ordinal = fromFirstBar ? index - barStart : index + firstNumber - 1;
+    if (fromFirstBar && ordinal < 0) {
+      // Counting down to bar 1: the beat just before it is -1.1, four before it -1.4.
+      const left = -ordinal - 1;
+      return `-${Math.floor(left / 4) + 1}.${(left % 4) + 1} Bars`;
+    }
     const bar = Math.floor(ordinal / 4);
     const number = index >= 0 ? (grid.numbers[index] || 1) : ((ordinal % 4 + 4) % 4) + 1;
     // The beat just before 1.1 is -1.4; there is no bar zero.

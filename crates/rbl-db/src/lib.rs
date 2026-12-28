@@ -12,6 +12,7 @@
 //!   user's library even by mistake.
 
 pub mod cipher;
+pub use cipher::WriteKeyCache;
 pub mod details;
 pub mod dropbox;
 pub mod export_info;
@@ -21,12 +22,16 @@ pub mod import;
 pub mod itunes;
 pub mod key;
 pub mod key_tag;
+pub mod tag_fields;
 pub mod locate;
+pub mod my_tag_comment;
 pub mod new_library;
+pub mod path_map;
 pub mod write;
 pub mod xml;
 mod schema;
 pub mod track_path;
+pub mod usn;
 
 use std::{
     path::{Path, PathBuf},
@@ -65,7 +70,15 @@ pub fn test_mode() -> bool {
 use serde::{Deserialize, Serialize};
 
 pub use schema::{SchemaProbe, SchemaSupport};
+pub use path_map::{PathRule, PathRules};
 pub use track_path::{StoredPath, TrackPaths};
+
+/// rekordbox's stock names for the eight track colours, `djmdColor` ids 1
+/// to 8: what a new library is given, and what a colour whose `Commnt` is
+/// NULL or empty is called. A library may rename them (Preferences ›
+/// Advanced › Browse › Color); the index reads its own names.
+pub const COLOR_NAMES: [&str; 8] =
+    ["Pink", "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -79,6 +92,10 @@ pub enum DbError {
     WriteRefused(String),
     #[error("unexpected database schema: {0}")]
     Schema(String),
+    /// The requested edit conflicts with existing library state. Nothing was
+    /// written. The message gives the reason so the caller can add context.
+    #[error("{0}")]
+    Conflict(String),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -242,6 +259,33 @@ pub fn write_refusal_reason(
     test_mode: bool,
     rekordbox_running: bool,
 ) -> Option<&'static str> {
+    write_refusal_reason_with_process_check(
+        is_real_install, test_mode, unsafe_writes_enabled(), || rekordbox_running,
+    )
+}
+
+/// [`write_refusal_reason`] that enumerates processes only when the answer
+/// depends on it: never for a fixture, under `RBXPORT_TEST`, or with unsafe
+/// writes on. Every independent write entry (restore, grid, link, backup)
+/// calls this itself; nothing is remembered between calls, so a rekordbox
+/// that started since the last one is always seen.
+#[must_use]
+pub fn write_refusal_reason_lazy(
+    is_real_install: bool,
+    test_mode: bool,
+    rekordbox_running: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    write_refusal_reason_with_process_check(
+        is_real_install, test_mode, unsafe_writes_enabled(), rekordbox_running,
+    )
+}
+
+fn write_refusal_reason_with_process_check(
+    is_real_install: bool,
+    test_mode: bool,
+    allow_running: bool,
+    rekordbox_running: impl FnOnce() -> bool,
+) -> Option<&'static str> {
     // Both rules protect the *installed* library. A fixture in a temp directory
     // is a different file that rekordbox has never heard of, so refusing to
     // write it while rekordbox runs protects nothing and makes the write tests
@@ -252,7 +296,7 @@ pub fn write_refusal_reason(
     if test_mode {
         return Some("RBXPORT_TEST is set and this is the real library; tests must copy a fixture first");
     }
-    if rekordbox_running && !unsafe_writes_enabled() {
+    if !allow_running && rekordbox_running() {
         return Some("rekordbox is running. Quit it before making changes.");
     }
     None
@@ -264,20 +308,48 @@ pub struct Library {
     conn: Connection,
     mode: OpenMode,
     location: LibraryLocation,
+    opened_file: Option<rbl_core::durable::FileIdentity>,
     schema: SchemaProbe,
     /// This machine's Dropbox folder, found once per handle as rekordbox
     /// caches it ([`dropbox::local_public_path`]).
     dropbox: std::sync::OnceLock<Option<String>>,
+    cloud: std::sync::OnceLock<track_path::CloudSettings>,
 }
 
 impl Library {
     /// Opens the library. See the module docs for the write rules.
     pub fn open(location: LibraryLocation, mode: OpenMode) -> Result<Self> {
+        Self::open_inner(location, mode, None, None)
+    }
+
+    fn open_inner(
+        location: LibraryLocation,
+        mode: OpenMode,
+        cache: Option<&mut WriteKeyCache>,
+        expected_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<Self> {
+        Self::open_guarded(
+            location, mode, cache, expected_file,
+            test_mode(), unsafe_writes_enabled(), &is_rekordbox_running,
+        )
+    }
+
+    /// The open with its guard inputs explicit, so a test can count scans.
+    pub(crate) fn open_guarded(
+        location: LibraryLocation,
+        mode: OpenMode,
+        mut cache: Option<&mut WriteKeyCache>,
+        expected_file: Option<rbl_core::durable::FileIdentity>,
+        in_test_mode: bool,
+        allow_running: bool,
+        running: &dyn Fn() -> bool,
+    ) -> Result<Self> {
         if mode == OpenMode::ReadWrite {
-            if let Some(reason) = write_refusal_reason(
+            if let Some(reason) = write_refusal_reason_with_process_check(
                 location.is_real_install,
-                test_mode(),
-                is_rekordbox_running(),
+                in_test_mode,
+                allow_running,
+                running,
             ) {
                 return Err(DbError::WriteRefused(reason.into()));
             }
@@ -288,6 +360,16 @@ impl Library {
             OpenMode::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         };
 
+        let current_file = match expected_file {
+            Some(file) => {
+                Self::check_writer_file(&location, Some(file), cache.as_deref_mut())?;
+                Some(file)
+            }
+            None if cache.is_some() || mode == OpenMode::ReadOnly => {
+                rbl_core::durable::file_identity_at(&location.master_db).ok()
+            }
+            None => None,
+        };
         let conn = Connection::open_with_flags(&location.master_db, flags)
             .map_err(|e| DbError::Open(format!("{}: {e}", location.master_db.display())))?;
 
@@ -296,6 +378,59 @@ impl Library {
         conn.pragma_update(None, "cipher", "sqlcipher")?;
         conn.pragma_update(None, "legacy", 4)?;
         conn.pragma_update(None, "key", &location.passphrase)?;
+        let using_raw = match (cache.as_deref_mut(), current_file) {
+            (Some(keys), Some(file)) => {
+                let Ok(using_raw) = keys.use_key(&conn, &location, file) else {
+                    drop(conn);
+                    keys.clear();
+                    return Self::open_guarded(location, mode, None, current_file, in_test_mode, allow_running, running);
+                };
+                using_raw
+            }
+            (Some(keys), None) => {
+                keys.clear();
+                false
+            }
+            (None, _) => false,
+        };
+        Self::check_writer_file(&location, current_file, cache.as_deref_mut())?;
+        let opened = Self::finish_open(location.clone(), mode, conn, current_file);
+        Self::check_writer_file(&location, current_file, cache.as_deref_mut())?;
+        if using_raw && matches!(&opened,
+            Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                if error.code == rusqlite::ErrorCode::NotADatabase)
+        {
+            drop(opened);
+            if let Some(cache) = cache {
+                cache.clear();
+            }
+            return Self::open_guarded(location, mode, None, current_file, in_test_mode, allow_running, running);
+        }
+        opened
+    }
+
+    fn check_writer_file(
+        location: &LibraryLocation,
+        file: Option<rbl_core::durable::FileIdentity>,
+        cache: Option<&mut WriteKeyCache>,
+    ) -> Result<()> {
+        if let Some(file) = file {
+            if rbl_core::durable::file_identity_at(&location.master_db).ok() != Some(file) {
+                if let Some(cache) = cache {
+                    cache.clear();
+                }
+                return Err(DbError::WriteRefused(
+                    "The library database changed. Reload the library before editing.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_open(
+        location: LibraryLocation, mode: OpenMode, conn: Connection,
+        opened_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<Self> {
         // Readers use committed snapshots. Writers explicitly require durable
         // journaling rather than depending on a connection's defaults.
         if mode == OpenMode::ReadWrite {
@@ -318,12 +453,17 @@ impl Library {
         }
         let schema = SchemaProbe::probe(&conn)?;
 
-        Ok(Self { conn, mode, location, schema, dropbox: std::sync::OnceLock::new() })
+        Ok(Self { conn, mode, location, opened_file, schema, dropbox: std::sync::OnceLock::new(), cloud: std::sync::OnceLock::new() })
     }
 
     /// Convenience: detect and open the installed library read-only.
     pub fn open_installed_read_only() -> Result<Self> {
         Self::open(detect()?, OpenMode::ReadOnly)
+    }
+
+    /// Identity checked around the fresh open, for publishing a loaded index.
+    pub fn opened_file(&self) -> Option<rbl_core::durable::FileIdentity> {
+        self.opened_file
     }
 
     pub fn schema(&self) -> &SchemaProbe {
@@ -417,16 +557,27 @@ impl DriveMapping {
     /// rekordbox's `replaceDrivePath` does; anything else unchanged.
     #[must_use]
     pub fn apply<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
-        let mut rest = path.char_indices();
-        for want in self.base.chars() {
-            match rest.next() {
-                Some((_, got)) if got == want || got.to_lowercase().eq(want.to_lowercase()) => {}
-                _ => return std::borrow::Cow::Borrowed(path),
-            }
-        }
-        let tail = rest.next().map_or("", |(i, _)| &path[i..]);
-        std::borrow::Cow::Owned(format!("{}{tail}", self.current))
+        replace_drive_prefix(path, &self.base, &self.current)
     }
+
+    /// Inverse of the reader substitution for a newly imported local file.
+    /// rekordbox 7.2.19 macOS arm64 `dsqlAddTrack` stores Base + suffix(Current) when
+    /// the working path starts with Current (case-insensitively).
+    pub(crate) fn store<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        replace_drive_prefix(path, &self.current, &self.base)
+    }
+}
+
+fn replace_drive_prefix<'a>(path: &'a str, from: &str, to: &str) -> std::borrow::Cow<'a, str> {
+    let mut rest = path.char_indices();
+    for want in from.chars() {
+        match rest.next() {
+            Some((_, got)) if got == want || got.to_lowercase().eq(want.to_lowercase()) => {}
+            _ => return std::borrow::Cow::Borrowed(path),
+        }
+    }
+    let tail = rest.next().map_or("", |(i, _)| &path[i..]);
+    std::borrow::Cow::Owned(format!("{to}{tail}"))
 }
 
 /// rekordbox's `tools::UnifiedFilePath::getDrivePathFromFilePath(path, true)`
@@ -468,16 +619,68 @@ fn drive_of(path: &str) -> String {
 /// [ASSUME] the second `getMasterDbDriveInfo` out-parameter is
 /// `CurrentDBDrive`, as in `getDriveInfo`.
 fn current_drive(folder: &str, is_default_folder: bool, stored: Option<&str>) -> Option<String> {
+    current_drive_with(folder, is_default_folder, stored, os_mount_point)
+}
+
+/// [`current_drive`] with the operating-system mount lookup supplied, for
+/// a path [`drive_of`] places on `/`.
+///
+/// [ASSUME] rekordbox has no Linux client, so nothing is observed there.
+/// A library authored on Windows and mounted on Linux keeps `E:/` as both
+/// stored drives; its mount (`/media/<user>/Music/`) takes the place of
+/// the `/Volumes/<name>/` rekordbox finds on macOS, so the same
+/// substitution applies. Like [`DriveMapping`] this is read-only.
+fn current_drive_with(
+    folder: &str,
+    is_default_folder: bool,
+    stored: Option<&str>,
+    mount_point: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let stored_value = stored.unwrap_or("");
     if is_default_folder || folder.starts_with(stored_value) {
         return stored.map(str::to_owned);
     }
     let drive = drive_of(folder);
     if drive == "/" {
-        stored.map(str::to_owned)
+        mount_point(folder).or_else(|| stored.map(str::to_owned))
     } else {
         Some(drive)
     }
+}
+
+/// The directory a Linux library folder's file system is mounted at, with
+/// a trailing `/`: the highest ancestor still on the folder's device
+/// (`st_dev`). `None` off Linux, when the folder cannot be read, or when
+/// it is on the root file system (there is no separate drive).
+#[cfg(target_os = "linux")]
+fn os_mount_point(folder: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // Resolve a selected symlink before walking parents: its lexical parent
+    // can be on another filesystem without the symlink being a mount root.
+    let folder = std::fs::canonicalize(folder).ok()?;
+    mount_point_by(folder.to_str()?, |p| std::fs::metadata(p).ok().map(|m| m.dev()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_mount_point(_folder: &str) -> Option<String> {
+    None
+}
+
+/// [`os_mount_point`] over any `device_of`, so tests need no real mount.
+#[cfg(any(target_os = "linux", test))]
+fn mount_point_by(folder: &str, device_of: impl Fn(&Path) -> Option<u64>) -> Option<String> {
+    let path = Path::new(folder);
+    let device = device_of(path)?;
+    let mut mount = path;
+    for ancestor in path.ancestors().skip(1) {
+        // An unreadable ancestor is not evidence of a mount boundary.
+        if device_of(ancestor)? != device {
+            break;
+        }
+        mount = ancestor;
+    }
+    let text = mount.to_str()?;
+    (text != "/" && !text.is_empty()).then(|| format!("{}/", text.trim_end_matches('/')))
 }
 
 impl Library {
@@ -510,14 +713,31 @@ impl Library {
     /// Everything [`TrackPaths::resolve`] needs from this library and this
     /// machine, read once.
     pub fn track_paths(&self) -> TrackPaths {
+        let cloud = self.cloud.get_or_init(|| {
+            if self.location.is_real_install { track_path::CloudSettings::local() } else { track_path::CloudSettings::default() }
+        });
         TrackPaths::new(self.drive_mapping(), self.dropbox_folder(), self.own_device_id())
+            .with_cloud(cloud)
+            .with_rules(path_map::active())
+    }
+
+    /// Supply local service settings for a disposable fixture, without
+    /// reading the installed account's settings or contacting the service.
+    pub fn set_fixture_cloud_settings(&self, google_drive: Option<String>, sync_enabled: bool, google_notice: bool) -> bool {
+        !self.location.is_real_install && self.cloud.set(track_path::CloudSettings {
+            dropbox_share: self.dropbox_folder(),
+            google_drive,
+            sync_enabled,
+            google_notice,
+            on_demand: false,
+        }).is_ok()
     }
 
     /// This machine's Dropbox folder as rekordbox uses it
     /// ([`dropbox::local_public_path`]), found on first use and kept for
     /// the life of this handle, as rekordbox keeps it for its session.
     pub fn dropbox_folder(&self) -> Option<String> {
-        self.dropbox.get_or_init(dropbox::local_public_path).clone()
+        self.dropbox.get_or_init(|| self.location.is_real_install.then(dropbox::local_public_path).flatten()).clone()
     }
 
     /// Fixes [`Self::dropbox_folder`] instead of looking it up, so a test
@@ -540,6 +760,16 @@ impl Library {
             .optional()?)
     }
 
+    /// The path columns of every live track with its id, in id order.
+    pub fn stored_paths(&self) -> Result<Vec<(String, StoredPath)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT CAST(ID AS TEXT), {} FROM djmdContent WHERE rb_local_deleted = 0 ORDER BY ID",
+            StoredPath::COLUMNS
+        ))?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, StoredPath::from_row_at(row, 1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// The `rb_file_id` of one live track as rekordbox reads it
     /// ([`file_id::parse`]): 0 when the track has none or is not there.
     pub fn file_id(&self, id: &str) -> Result<u64> {
@@ -557,11 +787,11 @@ impl Library {
 
     /// A stored `FolderPath` as rekordbox reads it: through the drive
     /// substitution, if this library has one.
+    ///
+    /// An explicit path mapping ([`path_map`]) that covers the path takes
+    /// the place of the drive substitution, as it does for every reader.
     pub fn real_folder_path(&self, folder_path: &str) -> String {
-        match self.drive_mapping() {
-            Some(m) => m.apply(folder_path).into_owned(),
-            None => folder_path.to_owned(),
-        }
+        TrackPaths::new(self.drive_mapping(), None, None).with_rules(path_map::active()).stored_to_local(folder_path)
     }
 }
 
@@ -644,6 +874,62 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_mount_stands_in_for_the_windows_drive_letter() {
+        // Device ids by directory: /media/u/Music is its own file system.
+        let dev = |p: &Path| -> Option<u64> {
+            let p = p.to_str()?;
+            if p.starts_with("/media/u/Music") {
+                Some(7)
+            } else if p.starts_with("/media") || p == "/" || p.starts_with("/home") {
+                Some(1)
+            } else {
+                None
+            }
+        };
+        assert_eq!(mount_point_by("/media/u/Music/PIONEER/Master", dev).as_deref(), Some("/media/u/Music/"));
+        assert_eq!(mount_point_by("/home/u/PIONEER/Master", dev), None, "root file system: no drive");
+        assert_eq!(mount_point_by("/nowhere/PIONEER/Master", dev), None);
+
+        // A Windows-authored library: both stored drives are E:/.
+        let mount = |f: &str| mount_point_by(f, dev);
+        let folder = "/media/u/Music/PIONEER/Master";
+        let current = current_drive_with(folder, false, Some("E:/"), mount).unwrap();
+        assert_eq!(current, "/media/u/Music/");
+        let m = DriveMapping::new("E:/", &current).unwrap();
+        assert_eq!(m.apply("E:/Music/Tracks/a.flac"), "/media/u/Music/Music/Tracks/a.flac");
+        assert_eq!(m.apply("e:/x.flac"), "/media/u/Music/x.flac");
+        assert_eq!(m.apply("F:/x.flac"), "F:/x.flac");
+
+        // Unchanged: the root file system keeps the stored value, the
+        // default folder never updates it, /Volumes and drive letters win.
+        assert_eq!(current_drive_with("/home/u/PIONEER/Master", false, Some("E:/"), mount).as_deref(), Some("E:/"));
+        assert_eq!(current_drive_with(folder, true, Some("E:/"), mount).as_deref(), Some("E:/"));
+        assert_eq!(current_drive_with("/Volumes/X/PIONEER/Master", false, Some("E:/"), mount).as_deref(), Some("/Volumes/X/"));
+        assert_eq!(current_drive_with("D:/PIONEER/Master", false, Some("E:/"), mount).as_deref(), Some("D:/"));
+    }
+
+    #[test]
+    fn an_unreadable_ancestor_does_not_manufacture_a_mount_point() {
+        let folder = "/media/u/Music/PIONEER/Master";
+        assert_eq!(mount_point_by(folder, |p| {
+            (p != Path::new("/media/u/Music/PIONEER")).then_some(7)
+        }), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_mount_point_is_an_ancestor_on_the_same_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("PIONEER").join("Master");
+        std::fs::create_dir_all(&folder).unwrap();
+        // None when the temp dir is on the root file system.
+        if let Some(mount) = os_mount_point(&folder.to_string_lossy()) {
+            assert!(folder.to_string_lossy().starts_with(&mount) && mount.ends_with('/'));
+        }
+        assert_eq!(os_mount_point("/nonexistent/PIONEER/Master"), None);
+    }
+
+    #[test]
     fn detect_from_reports_a_missing_options_file_clearly() {
         let err = detect_from(Path::new("/nonexistent/options.json")).unwrap_err();
         assert!(matches!(err, DbError::Io(_)));
@@ -673,6 +959,22 @@ mod tests {
         assert!(write_refusal_reason(false, true, false).is_none());
         assert!(write_refusal_reason(false, false, true).is_none());
         assert!(write_refusal_reason(false, true, true).is_none());
+    }
+
+    #[test]
+    fn writer_guard_only_scans_processes_when_needed() {
+        let scanned = std::cell::Cell::new(false);
+        let process_check = || {
+            scanned.set(true);
+            true
+        };
+        assert!(write_refusal_reason_with_process_check(false, false, false, process_check).is_none());
+        assert!(write_refusal_reason_with_process_check(true, true, true, process_check).is_some());
+        assert!(write_refusal_reason_with_process_check(true, false, true, process_check).is_none());
+        assert!(!scanned.get());
+        assert!(write_refusal_reason_with_process_check(true, false, false, process_check).is_some());
+        assert!(scanned.get());
+        assert!(write_refusal_reason_with_process_check(true, false, false, || false).is_none());
     }
 }
 

@@ -113,3 +113,11 @@ Decision: `perform-out` sets `cue` to "the output the Player opens is named
 DDJ-FLX4", checked on connect, on engine rebuild and on a `Player::device` change,
 calling `set_wish` only on a difference. Disconnect leaves the wish alone.
 Consequence: a system-default switch with no rebuild is seen at the next rebuild.
+
+## 2026-12-28 — Performance mode has its own bundle allowance
+
+Why: upstream v1.14.1 alone is 339.6 KB gz of its 340 KB total limit, so any
+add-on fails the gate however small; ours is 2.2 KB.
+Decision: `check-bundle-size.ts` adds 5 KB to upstream's limit on one `FLX:`
+line; `perf-budgets.json` is not edited. The initial-chunk gate is unchanged.
+Consequence: upstream's future limit changes apply to us as they are.

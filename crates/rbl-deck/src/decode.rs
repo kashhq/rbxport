@@ -70,11 +70,17 @@ pub struct Streamer {
     /// Where the next decoded frame sits in the file, at the device rate:
     /// symphonia's timeline, which `lead` turns into the track's.
     position: u64,
-    /// Device-rate frames rekordbox's timeline for this file runs ahead of the
-    /// decoder's: the track's frame `t` is the decoded frame `t - lead`. See
-    /// [`rbl_core::mpeg`]. Zero for anything but an MP3 whose first frames
-    /// rekordbox maps differently.
+    /// Device-rate frames the track's timeline runs ahead of the decoder's,
+    /// `head - trim`: the track's frame `t` is the decoded frame `t - lead`.
+    /// See [`rbl_audio::timeline`]. Zero unless the file's own timing moves
+    /// its start: an MP3 whose first frames rekordbox maps differently, or an
+    /// AAC `.m4a` with declared priming.
     lead: i64,
+    /// Frames of silence the track opens with, before the decoder's first
+    /// kept frame.
+    head: u64,
+    /// Decoded frames before the track's first frame, which are not played.
+    trim: u64,
     /// Frames of silence still to hand out before the first decoded one: what
     /// is left of a positive `lead` when playing from inside it.
     silence: u64,
@@ -93,9 +99,38 @@ pub struct Streamer {
 impl Streamer {
     /// Opens a file and prepares it to be played at `device_rate`.
     pub fn open(path: &Path, device_rate: u32) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
+        let (source, aifc) = rbl_audio::aifc::open(path).map_err(|e| {
+            // Stage and error class only: the path and the system's text can
+            // name the user's files, and the kind plus the OS code is what
+            // tells a privacy refusal (EPERM 1, EACCES 13) from a missing file.
+            tracing::warn!(
+                operation = "track-open",
+                kind = ?e.kind(),
+                os_error = e.raw_os_error(),
+                "the track could not be opened"
+            );
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                DeckError::TrackAccessDenied(e)
+            } else {
+                DeckError::Io(e)
+            }
+        })?;
+        Self::from_source(path, source, aifc, device_rate)
+    }
+
+    /// [`Self::open`] once the file is open: `source` is its bytes, `path`
+    /// names its format and its timing.
+    fn from_source(
+        path: &Path,
+        source: Box<dyn symphonia::core::io::MediaSource>,
+        aifc: rbl_audio::aifc::Aifc,
+        device_rate: u32,
+    ) -> Result<Self> {
+        // Read ahead on a thread of its own, so a slow disk's stall uses up
+        // read-ahead rather than the audio ring (`readahead.rs`).
+        let source = crate::readahead::ReadAhead::new(source).map_err(DeckError::Io)?;
         let stream = MediaSourceStream::new(
-            Box::new(file),
+            Box::new(source),
             symphonia::core::io::MediaSourceStreamOptions::default(),
         );
 
@@ -111,7 +146,10 @@ impl Streamer {
                 &FormatOptions::default(),
                 &MetadataOptions::default(),
             )
-            .map_err(|e| DeckError::Decode(e.to_string()))?;
+            .map_err(|e| {
+                tracing::warn!(operation = "format-probe", "audio format probe failed");
+                DeckError::Decode(aifc.describe(e))
+            })?;
         let format = probed.format;
 
         let track = format
@@ -126,28 +164,25 @@ impl Streamer {
             SeekMode::Coarse
         };
         let source_rate = track.codec_params.sample_rate.unwrap_or(device_rate).max(1);
+        // Cues, beats and waveforms are times on the file's own timeline, so
+        // the deck plays on it: an MP3 whose tag frame rekordbox plays as
+        // silence starts that much later here too, and an AAC `.m4a` starts
+        // after its declared priming and ends at its declared length.
+        let timeline = rbl_audio::timeline(path, track.codec_params.codec, source_rate);
         // Length in device-rate frames, which is what the playhead counts. A
         // file that does not say gets zero, and the deck reports what it has
         // played rather than a fraction of a length it does not know.
-        let total_frames = track
-            .codec_params
-            .n_frames
+        let total_frames = timeline
+            .end
+            .or(track.codec_params.n_frames)
             .map_or(0, |frames| scale_frames(frames, source_rate, device_rate));
+        let head = scale_frames(timeline.silence, source_rate, device_rate);
+        let trim = scale_frames(timeline.skip, source_rate, device_rate);
+        let lead = i64::try_from(head).unwrap_or(i64::MAX).saturating_sub(i64::try_from(trim).unwrap_or(i64::MAX));
 
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| DeckError::Decode(e.to_string()))?;
-
-        // Cues, beats and waveforms are times on rekordbox's timeline, so the
-        // deck plays on it: an MP3 whose tag frame rekordbox plays as silence
-        // starts that much later here too.
-        let lead = if track.codec_params.codec == CODEC_TYPE_MP3 {
-            let frames = std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file));
-            let scaled = i64::try_from(scale_frames(frames.unsigned_abs(), source_rate, device_rate)).unwrap_or(0);
-            if frames < 0 { -scaled } else { scaled }
-        } else {
-            0
-        };
 
         let resampler = if source_rate == device_rate {
             None
@@ -178,9 +213,10 @@ impl Streamer {
             taken: 0,
             position: 0,
             lead,
-            // A negative lead is decoded audio before the track's first frame.
-            silence: lead.max(0).unsigned_abs(),
-            skip: lead.min(0).unsigned_abs(),
+            head,
+            trim,
+            silence: head,
+            skip: trim,
             total_frames,
             drained: false,
             finished: false,
@@ -228,11 +264,15 @@ impl Streamer {
     /// to 576 frames early, a compressed format further — so whatever it
     /// overshoots by is decoded and thrown away. A cue point that is 7 ms out
     /// is a cue point in the wrong place.
+    ///
+    /// A frame at or past the end of the file lands at the end, finished, as
+    /// a track that played out is; it is not an error.
     pub fn seek(&mut self, track_frame: u64) -> Result<u64> {
-        // Inside a positive lead the decoder starts at its first frame, after
-        // the silence still to come; otherwise the decoder's own frame.
-        let silence = u64::try_from(self.lead).unwrap_or(0).saturating_sub(track_frame);
-        let frame = u64::try_from(i64::try_from(track_frame).unwrap_or(i64::MAX).saturating_sub(self.lead)).unwrap_or(0);
+        // Inside the opening silence the decoder starts at its first kept
+        // frame, after the silence still to come; otherwise the decoder's own
+        // frame, past whatever is trimmed from its front.
+        let silence = self.head.saturating_sub(track_frame);
+        let frame = track_frame.saturating_sub(self.head).saturating_add(self.trim);
         let seconds = frame as f64 / f64::from(self.device_rate.max(1));
         // MPEG needs an accurate packet timestamp. Coarse seeking can put
         // audio a packet ahead while reporting the requested timestamp: the
@@ -245,16 +285,13 @@ impl Streamer {
         // the discard below only moves forward. So an overshoot is stepped
         // back from, and a format that still overshoots after that pays for
         // the accurate seek rather than being played from the wrong place.
-        let mut landed = self.seek_to(seconds, self.seek_mode)?;
-        for back in BACKOFF_SECONDS {
-            if self.landed_frame(&landed) <= frame {
-                break;
-            }
-            landed = self.seek_to((seconds - back).max(0.0), SeekMode::Coarse)?;
-        }
-        if self.landed_frame(&landed) > frame {
-            landed = self.seek_to(seconds, SeekMode::Accurate)?;
-        }
+        let landed = match self.seek_landing(seconds, frame) {
+            Ok(landed) => Some(landed),
+            // A known end distinguishes an ordinary end seek from an
+            // unexpectedly short read while seeking inside the file.
+            Err(error) if self.total_frames > 0 && frame >= self.total_frames && past_the_end(&error) => None,
+            Err(error) => return Err(DeckError::Decode(error.to_string())),
+        };
 
         self.decoder.reset();
         for channel in &mut self.pending {
@@ -265,11 +302,20 @@ impl Streamer {
         }
         self.ready.clear();
         self.taken = 0;
-        self.drained = false;
-        self.finished = false;
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
         }
+        let Some(landed) = landed else {
+            // Keep the track loaded and let the next seek play it again.
+            self.drained = true;
+            self.finished = true;
+            self.position = self.total_frames;
+            self.skip = 0;
+            self.silence = 0;
+            return Ok(self.position());
+        };
+        self.drained = false;
+        self.finished = false;
         self.position = scale_frames(landed.actual_ts, self.source_rate, self.device_rate);
         self.skip = frame.saturating_sub(self.position);
         self.silence = silence;
@@ -278,17 +324,25 @@ impl Streamer {
         Ok(track_frame.max(self.position()))
     }
 
-    /// One demuxer seek, in seconds.
-    fn seek_to(&mut self, seconds: f64, mode: SeekMode) -> Result<SeekedTo> {
-        self.format
-            .seek(
-                mode,
-                SeekTo::Time {
-                    time: Time::from(seconds),
-                    track_id: Some(self.track_id),
-                },
-            )
-            .map_err(|e| DeckError::Decode(e.to_string()))
+    fn seek_landing(&mut self, seconds: f64, frame: u64) -> symphonia::core::errors::Result<SeekedTo> {
+        let mut landed = self.seek_to(seconds, self.seek_mode)?;
+        for back in BACKOFF_SECONDS {
+            if self.landed_frame(&landed) <= frame {
+                break;
+            }
+            landed = self.seek_to((seconds - back).max(0.0), SeekMode::Coarse)?;
+        }
+        if self.landed_frame(&landed) > frame {
+            landed = self.seek_to(seconds, SeekMode::Accurate)?;
+        }
+        Ok(landed)
+    }
+
+    fn seek_to(&mut self, seconds: f64, mode: SeekMode) -> symphonia::core::errors::Result<SeekedTo> {
+        self.format.seek(
+            mode,
+            SeekTo::Time { time: Time::from(seconds), track_id: Some(self.track_id) },
+        )
     }
 
     /// Where a seek landed, in the device-rate frames the playhead counts.
@@ -412,9 +466,28 @@ impl Streamer {
     fn decode_packet(&mut self) -> Result<bool> {
         loop {
             // The end of the stream is reported as an error rather than a
-            // condition, and a reader that has run out is not a failure.
-            let Ok(packet) = self.format.next_packet() else {
-                return Ok(false);
+            // condition, and a reader that has run out is not a failure. A
+            // read that failed is: before, it ended the track as if it had
+            // played to its end, with nothing said (`docs/plans/slow-disk.md`).
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(false);
+                }
+                Err(symphonia::core::errors::Error::IoError(e)) => {
+                    // Kind and OS code only, as for an open that fails.
+                    tracing::warn!(
+                        operation = "track-read",
+                        kind = ?e.kind(),
+                        os_error = e.raw_os_error(),
+                        "the track stopped being readable while it played"
+                    );
+                    return Err(DeckError::TrackRead(e));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the demuxer stopped early");
+                    return Ok(false);
+                }
             };
             if packet.track_id() != self.track_id {
                 continue;
@@ -570,6 +643,17 @@ impl Streamer {
     }
 }
 
+/// Whether a demuxer refused a seek because the file ends before the place
+/// asked for. Each format says so in its own way: MP3 finds a timestamp by
+/// scanning its frames up to it, and for one past the last frame that scan
+/// runs out of file, an end-of-stream read; WAV, AIFF, FLAC and MP4 check the
+/// timestamp against the length they declare and call it out of range.
+fn past_the_end(error: &symphonia::core::errors::Error) -> bool {
+    use symphonia::core::errors::{Error, SeekErrorKind};
+    matches!(error, Error::SeekError(SeekErrorKind::OutOfRange))
+        || matches!(error, Error::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
 /// A frame count from one rate into another, without overflowing on a long mix.
 fn scale_frames(frames: u64, from: u32, to: u32) -> u64 {
     if from == to || from == 0 {
@@ -583,6 +667,73 @@ fn scale_frames(frames: u64, from: u32, to: u32) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_failure_stage_does_not_log_paths_or_change_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap()).finish();
+        let invalid = dir.path().join("private-name-invalid.wav");
+        std::fs::write(&invalid, b"not an audio file").unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = Streamer::open(&invalid, 44_100).err().unwrap();
+            assert!(matches!(&error, DeckError::Decode(_)));
+            assert!(error.to_string().starts_with("unsupported or unreadable audio: "));
+            let valid = dir.path().join("private-name-valid.wav");
+            write_wav(&valid, 44_100, 2, &[0.; 100]);
+            assert!(Streamer::open(&valid, 44_100).is_ok());
+        });
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logged.contains("operation=\"format-probe\""), "{logged}");
+        assert_eq!(logged.lines().count(), 1, "valid audio emits no failure event");
+        assert!(!logged.contains("private-name"));
+        assert!(!logged.contains(&*dir.path().to_string_lossy()));
+        assert!(!logged.contains("unsupported"), "no arbitrary error text is logged");
+    }
+
+    fn open_failure_log(path: &Path) -> (DeckError, String) {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap()).finish();
+        let error = tracing::subscriber::with_default(subscriber, || Streamer::open(path, 44_100).err().unwrap());
+        (error, std::fs::read_to_string(log.path()).unwrap())
+    }
+
+    #[test]
+    fn open_failure_logs_the_stage_and_kind_without_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("private-name-missing.wav");
+        let (error, logged) = open_failure_log(&missing);
+        assert!(matches!(error, DeckError::Io(_)));
+        assert!(logged.contains("operation=\"track-open\""), "{logged}");
+        assert!(logged.contains("kind=NotFound"), "{logged}");
+        assert!(!logged.contains("private-name"), "{logged}");
+        assert!(!logged.contains(&*dir.path().to_string_lossy()), "{logged}");
+        assert!(!logged.contains("No such file"), "no system error text is logged: {logged}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_open_logs_permission_denied_and_the_os_code_without_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-name-denied.wav");
+        std::fs::write(&path, b"RIFF").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() { return; } // running as root
+        let (error, logged) = open_failure_log(&path);
+        assert!(matches!(error, DeckError::TrackAccessDenied(_)));
+        assert!(logged.contains("operation=\"track-open\""), "{logged}");
+        assert!(logged.contains("kind=PermissionDenied"), "{logged}");
+        assert!(logged.contains("os_error=Some(13)"), "{logged}");
+        assert!(!logged.contains("private-name"), "{logged}");
+        assert!(!logged.contains(&*dir.path().to_string_lossy()), "{logged}");
+    }
 
     /// A 16-bit PCM WAV, so the tests need no fixture file.
     fn write_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]) {
@@ -618,6 +769,113 @@ mod tests {
             samples.push(-value);
         }
         write_wav(path, rate, 2, &samples);
+    }
+
+    #[test]
+    fn an_aifc_labelled_in24_plays() {
+        // #527: QuickTime and Core Audio label 24-bit big-endian PCM `in24`,
+        // which symphonia 0.5 refuses on its own.
+        let frames = 2_205_u32;
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&2_u16.to_be_bytes());
+        comm.extend_from_slice(&frames.to_be_bytes());
+        comm.extend_from_slice(&24_u16.to_be_bytes());
+        comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        comm.extend_from_slice(b"in24");
+        comm.extend_from_slice(&[0, 0]);
+        let data: Vec<u8> = (0..frames * 2).flat_map(|i| (i32::try_from(i).unwrap() << 8).to_be_bytes()[1..].to_vec()).collect();
+        let mut body = b"AIFC".to_vec();
+        body.extend_from_slice(b"COMM");
+        body.extend_from_slice(&u32::try_from(comm.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&comm);
+        body.extend_from_slice(b"SSND");
+        body.extend_from_slice(&u32::try_from(data.len() + 8).unwrap().to_be_bytes());
+        body.extend_from_slice(&[0; 8]);
+        body.extend_from_slice(&data);
+        let mut file = b"FORM".to_vec();
+        file.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        file.extend_from_slice(&body);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue-527-in24.aif");
+        std::fs::write(&path, file).unwrap();
+
+        // Before #527 this was "unsupported feature: aifc: Compression type
+        // not implemented".
+        let mut streamer = Streamer::open(&path, 44_100).unwrap();
+        let played = drain(&mut streamer);
+        assert!(played.len().abs_diff(frames as usize * 2) <= 2, "{} samples", played.len());
+        assert!(played.iter().any(|s| *s != 0.0));
+    }
+
+    /// A stereo 16-bit AIFF of `frames` frames, the left channel a ramp and
+    /// the right its inverse, with a chunk of metadata after the sound.
+    fn aiff_then_metadata(path: &Path, frames: u32) {
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&2_u16.to_be_bytes());
+        comm.extend_from_slice(&frames.to_be_bytes());
+        comm.extend_from_slice(&16_u16.to_be_bytes());
+        comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        let mut sound = vec![0_u8; 8];
+        for i in 0..frames {
+            let value = i16::try_from(i * 10).unwrap();
+            sound.extend_from_slice(&value.to_be_bytes());
+            sound.extend_from_slice(&(-value).to_be_bytes());
+        }
+        let mut body = b"AIFF".to_vec();
+        for (tag, data) in [(b"COMM", comm.as_slice()), (b"SSND", sound.as_slice()), (b"ID3 ", &[0x7F_u8; 8][..])] {
+            body.extend_from_slice(tag);
+            body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            body.extend_from_slice(data);
+        }
+        let mut file = b"FORM".to_vec();
+        file.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        file.extend_from_slice(&body);
+        std::fs::write(path, file).unwrap();
+    }
+
+    #[test]
+    fn an_aiff_ends_with_its_samples_not_with_the_chunk_after_them() {
+        // symphonia 0.5.5 counts the sound chunk's eight-byte prefix as
+        // samples: this file was two frames longer than it is, and the last
+        // two were the header of the chunk after the sound.
+        for frames in [3_u32, 2_205] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("metadata-after.aif");
+            aiff_then_metadata(&path, frames);
+            let mut streamer = Streamer::open(&path, 44_100).unwrap();
+            assert_eq!(streamer.total_frames(), u64::from(frames));
+            let played = drain(&mut streamer);
+            assert_eq!(played.len(), frames as usize * 2, "{frames} frames");
+            for (i, frame) in played.chunks_exact(2).enumerate() {
+                let value = (i * 10) as f32 / 32_768.0;
+                assert!((frame[0] - value).abs() < 1e-6 && (frame[1] + value).abs() < 1e-6, "frame {i} of {frames}");
+            }
+            assert_eq!(streamer.position(), u64::from(frames));
+        }
+    }
+
+    #[test]
+    fn a_seek_in_an_aiff_knows_where_its_samples_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata-after.aif");
+        let frames = 2_205_u64;
+        aiff_then_metadata(&path, u32::try_from(frames).unwrap());
+        let mut streamer = Streamer::open(&path, 44_100).unwrap();
+        // The last frame is the last one handed out.
+        assert_eq!(streamer.seek(frames - 1).unwrap(), frames - 1);
+        let mut out = vec![0.0_f32; 64];
+        assert_eq!(streamer.fill(&mut out).unwrap(), 1);
+        let last = ((frames - 1) * 10) as f32 / 32_768.0;
+        assert!((out[0] - last).abs() < 1e-6 && (out[1] + last).abs() < 1e-6, "{} {}", out[0], out[1]);
+        assert_eq!(streamer.fill(&mut out).unwrap(), 0);
+        assert!(streamer.finished());
+        // Seeking to or beyond a known end clamps to it. With the old
+        // length the decoder would play two frames of trailing metadata.
+        for target in [frames, frames + 1] {
+            assert_eq!(streamer.seek(target).unwrap(), frames);
+            assert_eq!(streamer.fill(&mut out).unwrap(), 0);
+            assert!(streamer.finished());
+        }
     }
 
     #[test]
@@ -900,7 +1158,12 @@ mod tests {
         tone(&path, 44_100, 0.2);
 
         let mut streamer = Streamer::open(&path, 44_100).unwrap();
-        let _ = streamer.seek(44_100 * 10);
+        // The end of the track, not a file that cannot be read: the WAV
+        // demuxer refuses a timestamp past the length it declares, and the
+        // deck used to pass that refusal on as "unsupported or unreadable
+        // audio" (#843).
+        let landed = streamer.seek(44_100 * 10).expect("a seek past the end lands at the end");
+        assert_eq!(landed, streamer.total_frames());
         let mut out = vec![0.0_f32; 512];
         let mut guard = 0;
         while !streamer.finished() && guard < 100 {
@@ -908,6 +1171,165 @@ mod tests {
             guard += 1;
         }
         assert!(streamer.finished(), "a seek past the end never finished");
+    }
+
+    fn m4a_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures").join(name)
+    }
+
+    /// Left channel of what the deck plays and the first frame over 0.2.
+    fn burst_frame(played: &[f32]) -> usize {
+        played.chunks(2).position(|f| f[0].abs() > 0.2).unwrap()
+    }
+
+    #[test]
+    fn an_aac_m4a_plays_from_its_declared_start_to_its_declared_end() {
+        // #410: the same timeline analysis and the waveform use. The first
+        // burst is due at 0.5 s of the 22.05 kHz fixture.
+        for (name, silence) in [
+            ("clicks-22k-aac-priming.m4a", 0),
+            ("clicks-22k-aac-itunes-2112.m4a", 0),
+            ("clicks-22k-aac-smpb-only.m4a", 0),
+            ("clicks-22k-aac-empty-edit.m4a", 5_500),
+        ] {
+            let mut streamer = Streamer::open(&m4a_fixture(name), 22_050).unwrap();
+            assert_eq!(streamer.total_frames(), 44_100 + silence, "{name}");
+            let played = drain(&mut streamer);
+            assert_eq!(played.len() / 2, 44_100 + silence as usize, "{name}");
+            let burst = burst_frame(&played);
+            assert!((11_025 + silence as usize..=11_028 + silence as usize).contains(&burst), "{name}: {burst}");
+            assert!(played[..silence as usize * 2].iter().all(|&s| s == 0.0), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_seek_into_an_aac_m4a_lands_on_the_same_timeline() {
+        for name in ["clicks-22k-aac-itunes-2112.m4a", "clicks-22k-aac-empty-edit.m4a"] {
+            let path = m4a_fixture(name);
+            let all = drain(&mut Streamer::open(&path, 22_050).unwrap());
+            // Inside the opening silence, inside the music, and in the last packet.
+            for target in [0_u64, 100, 6_000, 11_025, 20_000, 40_000] {
+                let mut streamer = Streamer::open(&path, 22_050).unwrap();
+                streamer.seek(target).unwrap();
+                let played = drain(&mut streamer);
+                assert_eq!(played, all[target as usize * 2..], "{name} from {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resampled_aac_m4a_keeps_the_declared_start() {
+        let mut streamer = Streamer::open(&m4a_fixture("clicks-22k-aac-itunes-2112.m4a"), 44_100).unwrap();
+        assert_eq!(streamer.total_frames(), 88_200);
+        let played = drain(&mut streamer);
+        assert_eq!(played.len() / 2, 88_200);
+        // 0.5 s at 44.1 kHz, give or take the resampler's own group delay.
+        let burst = burst_frame(&played);
+        assert!((22_050 - 100..=22_050 + 100).contains(&burst), "{burst}");
+    }
+
+    /// #843: a seek to or past the end of an MP3 is the end of the track, as
+    /// it is for a WAV, not a file that cannot be read. symphonia's MP3
+    /// demuxer finds a timestamp by scanning the frames up to it, and for one
+    /// past the last frame that scan runs out of file. The deck passed that
+    /// on as "unsupported or unreadable audio: end of stream", and the
+    /// interface takes a deck error for a failed load and drops the track.
+    #[test]
+    fn a_seek_to_or_past_the_end_of_an_mp3_ends_the_track_rather_than_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = lame_mp3(dir.path());
+        let mut streamer = Streamer::open(&mp3, 44_100).unwrap();
+        let total = streamer.total_frames();
+        assert!(total > 0);
+        for at in [total, total + 1, total + 44_100 * 10] {
+            let landed = streamer.seek(at).unwrap_or_else(|e| panic!("a seek to {at} of {total} failed: {e}"));
+            assert_eq!(landed, total, "a seek to {at} lands at the end");
+            let mut out = vec![0.0_f32; 1024];
+            assert_eq!(streamer.fill(&mut out).unwrap(), 0, "nothing is played past the end");
+            assert!(streamer.finished(), "a seek to {at} leaves the track finished");
+        }
+        // PLAY on a deck that has ended seeks to 0: the whole file plays again.
+        assert_eq!(streamer.seek(0).unwrap(), 0);
+        assert!(!streamer.finished());
+        assert_eq!(drain(&mut streamer).len(), total as usize * 2);
+    }
+
+    /// #843: only a seek at or past the known end is the end of the track. A
+    /// short read while seeking to an earlier position is a damaged file and
+    /// stays a decode error.
+    #[test]
+    fn a_short_read_before_the_end_is_still_a_decode_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = lame_mp3(dir.path());
+        // The file has lost its tail, as a partial copy has, while its header
+        // still declares the whole length. (Cut after it was opened, the deck
+        // would already hold the file in memory: see `readahead.rs`.)
+        std::fs::OpenOptions::new().write(true).open(&mp3).unwrap().set_len(2_000).unwrap();
+        let mut streamer = Streamer::open(&mp3, 44_100).unwrap();
+        let total = streamer.total_frames();
+        assert!(total > 0, "the header still declares the length");
+        let error = streamer.seek(total / 2).expect_err("a seek into a missing tail is not an end seek");
+        assert!(matches!(error, DeckError::Decode(_)), "{error:?}");
+    }
+
+    /// A file whose reads start failing partway, as a card that is pulled or
+    /// a reader that resets and stays down.
+    struct FailsAfter {
+        file: std::fs::File,
+        at: u64,
+        good: u64,
+    }
+
+    impl std::io::Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.at >= self.good {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            let room = usize::try_from(self.good - self.at).unwrap().min(buf.len());
+            let n = self.file.read(&mut buf[..room])?;
+            self.at += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for FailsAfter {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.at = self.file.seek(pos)?;
+            Ok(self.at)
+        }
+    }
+
+    impl symphonia::core::io::MediaSource for FailsAfter {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            self.file.metadata().ok().map(|m| m.len())
+        }
+    }
+
+    /// `docs/plans/slow-disk.md`, cause 2: a read that failed was taken as
+    /// the end of the stream, so the deck stopped as though the track had
+    /// played out, and nothing said why.
+    #[test]
+    fn a_file_that_stops_being_readable_is_an_error_not_the_end_of_the_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        tone(&path, 44_100, 3.0);
+        let source = FailsAfter { file: std::fs::File::open(&path).unwrap(), at: 0, good: 200_000 };
+        let mut streamer = Streamer::from_source(&path, Box::new(source), rbl_audio::aifc::Aifc::default(), 44_100).unwrap();
+        let mut block = vec![0.0_f32; 1024];
+        let mut played = 0;
+        let error = loop {
+            match streamer.fill(&mut block) {
+                Ok(0) => panic!("the track ended after {played} frames instead of reporting the failed read"),
+                Ok(frames) => played += frames,
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(&error, DeckError::TrackRead(e) if e.raw_os_error() == Some(5)), "{error:?}");
+        assert!(played > 40_000, "what could be read was played first: {played} frames");
+        assert!(!streamer.finished());
     }
 
     #[test]

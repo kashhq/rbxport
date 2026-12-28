@@ -129,7 +129,7 @@ flowchart TD
     Per --> Stick[ExportSelection::for_stick: recover the stick, add its loose tracks]
     Stick --> Export[rbl_export::export_cancellable]
     Export --> Plan[plan::from_baseline: reconcile, estimate, peak-space check]
-    Plan --> Prep[Shared PreparationCache: probes, conversions, source copies]
+    Plan --> Prep[Shared PreparationCache: probes and bounded conversions]
     Prep --> Writers[rbl-pdb, ext_pdb, rbl-onelibrary, rbl-anlz]
     Writers --> Stage[(.rbxport-staging-* on the stick)]
     Stage --> Commit[Publication::commit_retained]
@@ -205,14 +205,11 @@ The `sync` callback in `SyncManager.tsx` runs these steps in order:
    that copy; one without is skipped.
 4. Sticks whose estimate says `enoughSpace === false` are left out with "Not
    enough temporary space to sync safely". The others continue.
-5. Nothing is imported (#199). SYNC only writes: play history and CDJ/mixer
-   settings already on the stick are kept by the export (`reconcile`
-   retains device history; My Settings files are copied only where the
-   stick has none), and a rating or cue edited on the stick stops the sync
-   with a conflict (see "Conflicts that leave the stick unchanged") until
-   **Import** brings it back. Import is a
-   separate action (`runUsbImport`), and what it brings back is the
-   `usbExport.importButton*` preferences. This is rekordbox's split [OBS
+5. SYNC publishes to the player catalogs and keeps existing device history
+   and CDJ/mixer settings. It reconciles [eligible ratings and history](#player-ratings-and-history)
+   and reports unresolved changes as conflicts. **Import** explicitly
+   brings changes back to the desktop Collection through `runUsbImport`
+   according to the `usbExport.importButton*` preferences. [OBS
    rekordbox 5.5.0 manual pp. 35-36, 84; USB Export Guide 2025-10 p. 5]:
    its sync exports the ticked playlists "in the latest status", while
    cues, beat grids, colors, ratings and comments come back only through
@@ -303,7 +300,22 @@ playlists or history (#304).
    destination is not a directory (`NotFound`).
 2. Captures a `VolumeIdentity`, an open handle on the mount root. Every later
    step checks it, so a different stick mounted at the same path is refused
-   rather than written.
+   rather than written. This includes the recovery that runs before an export
+   (`rbl_export::recover_bound`, `Publication::new_bound`) for Export Playlist,
+   Export Folder, Export Track and the Sync Manager, and the recovery and read
+   lock of a USB import. The check runs before and after each lock; it is not
+   atomic, because std has no descriptor-relative operations, so a swap
+   between a check and the next path operation is refused by the next check
+   rather than prevented. Entry points that hold no reservation (the settings
+   panel, `create_library`, `verify`, device-library reads and grid edits)
+   still recover by path alone with `rbl_export::recover` (#662).
+   The handle is the root's device and inode, with one exception: a FAT mount
+   root has no inode on disk, and the FAT driver in macOS 15.1.1 gives it a
+   new one after every write [OBS 2026-12-03, macOS 15.1.1 virtual machine, a
+   virtual USB stick and a disk image; macOS 15.7.7 keeps inode 2]. For that
+   root alone (`root_unchanged` in `durable.rs`) a changed inode on the same
+   device is not a change (#778); a path that names another device, or any
+   other folder, must still match exactly.
 3. Inserts an `AtomicBool` into `EXPORT_CANCEL`. A second export to the same
    path, or to another path on the same volume, is refused with "An export to
    this device is already running." If no other job is running, it clears
@@ -321,8 +333,20 @@ shared cache is pruned.
   `export_progress()`. Repeated events of the same stage and unit within
   100 ms are dropped; a new stage, unit, or terminal state is sent at once.
   `canCancel` is computed from the stage.
+- While it writes, it holds `rbl_devices::awake::KeepAwake`: an IOKit
+  `PreventUserIdleDisplaySleep` assertion on macOS (the one rekordbox holds
+  while it is in front) and system and display power requests on Windows,
+  so a long sync never runs into idle sleep, as in rekordbox. Sleep the user
+  asks for is not blocked; Linux asks nothing. `[ASSUME]` Idle sleep may be
+  one way a stick gets cut off under in-flight writes; that is not
+  established for #661.
 - On success it updates the job with `upToDate`, counters, and
   `warningsCount`.
+- `sync_error` words a failed write the stick itself reported (EIO on macOS
+  and Linux, a CRC, I/O device or hardware error on Windows, or the
+  export's `DeviceGone`) as "An error occurred while exporting: the USB
+  drive could not read or write its data…", telling the user to check the
+  drive before syncing to it again. The OS error stays as the detail.
 - Errors pass through `disconnected_during_export`. If the export failed and
   the mount path is no longer a directory, the error becomes "The USB was
   disconnected during the sync. Plug it back in and sync again; the sync
@@ -338,7 +362,7 @@ flowchart LR
     C --> D2[scoped thread: stick 2]
     D1 --> E1[export_cancellable]
     D2 --> E2[export_cancellable]
-    E1 --> P[PreparationCache: one preparation per input and profile, at most two at once]
+    E1 --> P[PreparationCache: serialized converted-file use]
     E2 --> P
     E1 --> F1[per-file copy: reader + writer thread, 4 x 1 MiB queue]
 ```
@@ -351,10 +375,15 @@ flowchart LR
   cannot happen in the middle of building a selection. The locks are dropped
   before any stick is written.
 - `EXPORT_CACHE` is one `rbl_export::cache::PreparationCache` under
-  `<state dir>/cache/usb-export`, shared by every job. A per-key gate makes
-  one worker prepare a given source and profile while others wait for it; a
-  counter allows at most two preparations at once. It is pruned to 8 GiB at
-  startup and when the last job ends. Recovery never depends on it.
+  `<state dir>/cache/usb-export`, shared by every job. Ordinary audio is read
+  from its source and copied directly into the destination's recoverable
+  stage; it has no full-size internal source copy. Converted audio is cached
+  for reuse across sticks. Converted-file use is serialized through the
+  destination copy so an active reader cannot be evicted. Before conversion,
+  completed entries are pruned to 6 GiB; the conversion staging file is
+  capped at 2 GiB. The cache is also pruned to 8 GiB at startup and after
+  the last job. An output above 2 GiB is converted in the destination stage.
+  Recovery never depends on the local cache.
 - `copy_data_observed` in `rbl-export` copies each file with a reader and a
   writer thread connected by a bounded channel (`COPY_QUEUE` = 4,
   `COPY_BUFFER` = 1 MiB), so the source read and the USB write overlap. It
@@ -403,7 +432,7 @@ stick's manifest records (when the manifest's `db_id` matches).
 `for_stick_inspected(.., recover_device: false)` does the same without
 recovery, for the preview.
 
-### `write_export_with_phase`
+### `write_export`
 
 1. Refuses if the destination is not a directory (`NotFound`).
 2. Refuses if `rbl_db::is_rekordbox_app_running()` (`ReadOnly`). See the
@@ -422,8 +451,10 @@ recovery, for the preview.
    EXPORT_CACHE, expected_volume, verify_all }`. `ExportError::Cancelled`
    maps to `ErrorKind::Cancelled`. Every other export error maps to
    `Internal`, with the error text as the message.
-6. A report that is not `verified` is an error. Otherwise it emits
-   `finalizing` and returns the `ExportReportDto`.
+6. A report that is not `verified` is an error. Otherwise it returns the
+   `ExportReportDto`. After committing the retained publication, the export
+   library emits `finalizing` before it verifies the saved databases, seals
+   the receipt, and retires the journal.
 
 So the Tauri layer **does** create `DEVSETTING.DAT` on a stick that has none
 when stick defaults are passed. The `rbl-export` crate itself never creates
@@ -470,7 +501,7 @@ is reported as `ExportError::Cancelled`.
 | 13 | Stamp the stick's analysis files by file information. | `snapshot::analysis_stamp` | Done after the baseline checks, so a refused sync says so at once (#331). Rechecked before publication. |
 | 14 | Plan: reconcile the selection with the stick, estimate audio actions, and compute peak space. Refuse if free space is below `peak_bytes` and no size is unknown. | `plan::from_baseline`, `reconcile::prepare`, `estimate::estimate_inspected` | The same planner backs the preview. See [Reconcile](#reconcile-what-is-kept-replaced-or-removed) and [Space accounting](#space-accounting). |
 | 15 | Hash recorded tracks whose source revision changed (`planning`). | `PreparationCache::source_hash` | A revision change with the same bytes (a touched mtime) keeps the copy. |
-| 16 | Shared preparation: probe, then convert or copy each new or changed source into the cache (`converting`, `preparing`). | `PreparationCache::needs_conversion`, `converted`, `original` | One preparation per input and profile across all sticks. A cache that cannot be written (full, read-only, permission) falls back to direct staging. A failed preparation keeps the existing USB version when there is one (`update-failed`), else fails the track. |
+| 16 | Shared preparation: probe each changed source and determine whether conversion is needed. Conversion runs as that track is staged. | `PreparationCache::needs_conversion`, `with_converted` | Ordinary audio is copied straight from source to the destination stage. Converted output can be reused across sticks within the bounded cache. If the internal cache is full or unwritable, conversion runs in the destination stage. A failed preparation keeps the existing USB version when there is one (`update-failed`), else fails the track. |
 | 17 | Merge the stick's My Tags into the library's. | inline | Tags that exist only on the stick are kept. |
 | 18 | Assign ids: playlists first, then tracks. Check that ids are unique and playlist membership is valid. | `playlist_ids`, `assign_ids` | Ids are pinned to the previous manifest, so they stay the same between syncs ([why](usb-export-db.md#incremental-sync)). |
 | 19 | Work out where each track goes: in place, adopted, or copied; the path; the collision suffix. | `previous_in_place`, `in_place_paths`, `adopted_paths`, `layouts` | Every path is decided before any file is written. Adoption reads both files (`checking` in bytes). |
@@ -486,13 +517,13 @@ is reported as `ExportError::Cancelled`.
 | 29 | Verify the staged generation (`verifying`). | `verification::verify_staged_incremental` | Both databases are present and agree, ids are unique, referenced files exist (stage, then staged moves, then the stick), changed analysis parses, the playlist tree is valid. Trusted reused outputs are not parsed again. On failure: "The export did not verify, so the USB was left as it was". |
 | 30 | Stage the Tauri layer's settings images. | `settings_files` | Only My Settings names and `DEVSETTING.DAT` are accepted. They overwrite step 26's copy of the same file. |
 | 31 | Write the manifest into the stage: generation (request, inputs, recipes, warnings), baseline = staged snapshot, structure digest. | `Manifest::save_at` | Output receipts and database signatures are filled in after publication (step 37). |
-| 32 | List the publication: staged files, staged moves, removals for `exportLibrary.db-wal`/`-shm` and dropped analysis extensions, and obsolete owned files. | `staged_files` | Names are mapped to NFC so they match the database paths ([why](#filesystems)). An obsolete file is removed only if it is trusted or still has the stamp this app recorded; analysis directories are never removed recursively. |
+| 32 | List the staged files, staged moves, removals for `exportLibrary.db-wal`/`-shm` and dropped analysis extensions, and obsolete owned files. Require OneLibrary and SyncCore rollback journals to stay absent when replacing OneLibrary. | `staged_files`, `protect_player_catalog_publication` | Names are mapped to NFC so they match the database paths ([why](#filesystems)). An obsolete file is removed only if it is trusted or still has the stamp this app recorded. Analysis directories are removed only when empty. |
 | 33 | Recheck: Verify all files source hashes, trusted outputs, database signatures, analysis stamps, and input revisions. | `incremental::recheck` | "The device changed during sync. Close other writers and retry." if anything changed while staging. |
-| 34 | Last cancellation check, then report `publishing`. | `cancelled()` | After this point the run is not cancellable. |
-| 35 | Publish while retaining the previous generation. | `Publication::commit_retained` | Writes `.verification-required` into the journal. A failure with the marker present rolls back. |
+| 34 | Check for cancellation, then report `publishing`. | `cancelled()` | The progress UI disables Stop while saving. |
+| 35 | Flush the stage, recheck the live catalog fingerprints and migration revision, then publish while retaining the previous generation. | `Publication::commit_retained_staged_checked` | A change before intent aborts publication. Equivalent OneLibrary checkpoints pass the catalog check. `.verification-required` keeps the previous images available for rollback. |
 | 36 | Verify the published databases and their track count. | `verification::verify_databases` | Failure rolls back: "Published generation did not verify: …; the previous library was restored". |
 | 37 | Record output receipts and database signatures in the manifest and seal it. | `incremental::output_revisions`, `Publication::seal` | Receipts are read from the stick after publication, not from the stage. |
-| 38 | Finalize the journal; remove emptied directories. | `Publication::finalize` | Old images are reclaimed only now. Empty-directory removal is cosmetic and uses `remove_dir`, which refuses a populated directory. |
+| 38 | Finalize the journal and remove emptied directories. | `Publication::finalize` | Finalization retires the verification marker with the old images. A SQLite rollback journal can hold finalization for a retry. `remove_dir` refuses a populated directory. |
 
 ### Reconcile: what is kept, replaced, or removed
 
@@ -537,8 +568,12 @@ is reported as `ExportError::Cancelled`.
   `exportLibrary.db` (`sources_from_one`) or `export.pdb`
   (`sources_from_legacy`), or from the manifest's `device_sources` when the
   baseline is reused. Their audio and analysis stay exactly as they are,
-  and conversion is skipped. The manifest records `preserved` for every
-  track. It is `true` for a track another writer put there, so a later sync
+  and conversion is skipped. A negative or oversized OneLibrary BPM stops
+  the sync before device changes are committed: a write-back source must
+  not turn invalid metadata into zero and erase the other database's BPM.
+  Valid zero and positive BPM values remain accepted. The manifest records
+  `preserved` for every track. It is `true` for a track another writer put
+  there, so a later sync
   still treats it as the stick's rather than as a track it exported and can
   take off (#317). It is `false` for a track an earlier export put there
   that a device playlist or history still names (`DeviceTrack::exported`):
@@ -625,13 +660,91 @@ own deselected tracks would otherwise take it off (#471). [ASSUME]
 rekordbox does the same, since it kept the added track in no playlist at
 step 4; its handling of a deselected playlist's tracks was not observed.
 
+**A track dropped on the stick from rbxport.** A drop from the Devices tree
+exports the stick's own contents plus the new tracks
+(`RequestSource::DeviceContents`) and writes the manifest again.
+`reconcile::keep_library_record` then puts back what the last sync recorded
+of the library: each track's library id, source and copy receipts, the
+collection rating, each playlist's library entries, single-track exports and
+History session ids. The next sync therefore treats the drop as in the table
+above. On a stick rekordbox synced and rbxport has not, rekordbox's
+`Timestamp` still decides.
+
+Where a player or rekordbox had already changed the stick before the drop,
+the baseline keeps the last sync's version of that playlist, track row, cue
+or My Tag, and the cue receipts of that analysis file. The next sync then
+stops on the edit as it would with no drop. Such a baseline does not match
+what the stick holds, so the manifest records no database signatures, and
+the next export reads both databases in full. The drop's own changes are not
+held back: a playlist dropped on can still be taken off by unticking it.
+A drop on a playlist whose library entries were removed on the stick is
+refused.
+
+A track deleted on the stick keeps its baseline row and its manifest entry
+through a drop. The entry holds the track's device id, so no dropped track
+takes that id and the next sync still finds the deletion. Dropping the
+deleted track itself is refused. A sync that leaves the track out goes
+through and forgets it.
+
 `crates/rbl-export/tests/device_playlist_edits.rs` runs the rekordbox steps
-on a temporary stick, with and without a manifest, using the #309 times.
+on a temporary stick, with and without a manifest, using the #309 times, and
+with step 2 made by rbxport's own drop. The edits made before a drop are
+there too, with the cue cases in `player_cue_edits.rs` and the My Tag cases
+in `my_tag_positions.rs`.
 
 rekordbox's side is in
 [usb-export-db.md](usb-export-db.md#what-a-later-sync-does-to-a-playlist-edited-on-the-device).
 Every column follows the same steps: sync, add on the stick, sync, change
 the library, sync.
+
+#### Player ratings and history
+
+For a managed USB with a verified export receipt, both player catalogs
+identify a rating row by the same master library ID, content ID and audio
+path. The receipt keeps the Collection rating and the published device
+rating independently. A player change carries forward to both catalogs
+when the Collection rating is unchanged. Equal changes converge, and
+different changes stop the export. An explicit rating change in the
+Collection takes effect when the players have left the last exported value
+alone. The export leaves the Collection rating in the desktop database.
+Zero stars is a valid change. Removing a rated track still goes through the
+ordinary device-change check.
+
+Matching history copies pair one-to-one by name and ordered track
+occurrences. A session previously published to both catalogs can retain a
+one-sided append when the other copy matches the receipt and both formats
+still refer to the same verified tracks. The session keeps its ID and
+repeated plays. Competing edits to that shared session require review. A
+session still present in either catalog remains eligible for export, and
+history folders publish in OneLibrary. Before publication, both physical
+catalogs are checked against the history each format can represent.
+
+The rating redistribution and shared-session append rules apply to media
+without SyncCore. [OBS, emulator] CDJ-3000 3.20 wrote Device Library ratings
+and history, and XDJ-AZ 1.30 wrote OneLibrary ratings and history. RBXport
+mirrored each change into the other format and retained it after an
+unchanged repeat export. Generated catalog tests cover conflicts and
+shared-session appends.
+
+On a stick rekordbox 7.3 has migrated, SyncCore holds the state rekordbox
+last saw both player catalogs agree on, and rekordbox reads a row both
+player catalogs hold but SyncCore lacks as two additions. RBXport therefore
+writes SyncCore's `playlist` and `playlist_content` tables, and its `history`
+and `history_content` tables, with the OneLibrary it publishes, in the same
+publication, under the conditions in `crates/rbl-export/src/sync_core_write.rs`.
+Every other SyncCore table, track rows included, stays rekordbox's to merge.
+[OBS, rekordbox 7.3 with the XDJ-AZ 1.30 emulator] A player rating on a
+migrated stick changed only OneLibrary. RBXport refuses to export over it
+until it is imported, and rekordbox carried it to `export.pdb` and SyncCore.
+A player history session that RBXport mirrored to `export.pdb` without
+SyncCore came back from rekordbox as two sessions; with the session written
+to SyncCore too, rekordbox kept one. With no export receipt of its own,
+RBXport reads SyncCore's sessions as the agreed history baseline, so a play
+appended on one player format stays in its session; rekordbox then kept one
+session. [OBS, CDJ-3000 3.20 emulator] A legacy-only player session reached
+OneLibrary and SyncCore once, and a player memory cue changed only the
+analysis files, which rekordbox did not copy into SyncCore. [UNKNOWN]
+History folders; RBXport leaves SyncCore unchanged for them.
 
 ### Per track
 
@@ -648,16 +761,26 @@ In loop order:
    naming the path, nothing is copied, and verification does not count that
    file as missing (#317). rekordbox's export only visits the tracks it is
    given, so it leaves such a row as well. `ENXIO`, `ENODEV`, or `EIO`
-   becomes `DeviceGone`.
+   becomes `DeviceGone`; on Windows, where those numbers mean access
+   denied, invalid handle and write protected, only `ERROR_NOT_READY`,
+   `ERROR_DEV_NOT_EXIST` and `ERROR_DEVICE_NOT_CONNECTED` do.
 4. **Conversion.** `compatibility` is set and the cache's probe says the
    file needs it. The file is renamed `{stem}-rbx-cdj-{export_id}.{ext}`.
    Preserved device tracks are never converted. Conversion profiles are
-   44.1 kHz stereo PCM16 for WAV/AIFF and 320 kbps MP3.
+   stereo PCM for WAV/AIFF at the source's depth and rate within a 24-bit / 48 kHz
+   ceiling (`Target::new` in `rbl-audio`; the profile name carries the depth
+   and rate, so a changed target is a different cache and manifest key) and
+   320 kbps / 44.1 kHz MP3.
 5. **Analysis directory.** `analysis_directory(audio, root)` is the CDJ
    firmware path hash ([§3](usb-export-db.md#3-audio-files),
    [collisions](usb-export-db.md#analysis-path-collisions)). On a collision
    the file name gets a suffix and the hash is computed again. A duplicate
-   audio path is a `Conflict`.
+   audio path is a `Conflict`. A preserved device track keeps its path, its
+   analysis directory, and its `ANLZ000n` slot as the stick has them. A
+   selected track laid out on its path is the one that gets the suffix.
+   The analysis collision check reserves the preserved track's directory
+   and slot together, so a preserved `ANLZ0001` leaves that directory's
+   `ANLZ0000` free for a selected track.
 6. **Reuse, move, or copy.**
    - *In place*: the library's own file is already on the stick
      (`on_stick`). The databases point at it, nothing is copied, and it is
@@ -676,9 +799,11 @@ In loop order:
      hashed against `audio_hash` and the source, and its new stamp is
      recorded. Manifests without `audio_hash` fall back to `files_equal`.
      See [Incremental sync](usb-export-db.md#incremental-sync).
-   - *Otherwise*: the prepared cache file, or the source, is copied into the
-     stage (`copying` in bytes), or converted (`converting` in milliseconds
-     of audio) when there is no cache. A copy failure on a new track fails
+   - *Otherwise*: ordinary audio is copied from the source into the destination
+     stage (`copying` in bytes). Converted audio is copied from the bounded
+     cache while its consumer lock is held, or converted directly into the
+     destination stage (`converting` in milliseconds of audio) if the cache
+     cannot hold it. A copy failure on a new track fails
      that track and the sync continues. A failure on a track the stick
      already holds, a full disk, or a lost device stops the run.
 7. If the track moved, the old audio path and analysis directory go on the
@@ -693,7 +818,14 @@ In loop order:
    or the audio was converted (source VBR offsets must not point into a
    different encoding), the export phrase mask and device preview encoding
    are applied, and the DAT and EXT cue lists are replaced with the library
-   cues (`rbl_anlz::cues::sections`). See
+   cues (`rbl_anlz::cues::sections`). A FLAC's EXT gains the `PVB2` seek
+   index rekordbox writes when it has none (`flac_seek`: 400 frame entries
+   built from structurally parsed frames with CRC checks), and a converted track's EXT drops it.
+   Existing indexes are preserved. Files with unknown total sample counts,
+   incomplete frames, or malformed coding do not receive a generated index.
+   The FLAC parser follows [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html)
+   for frame headers, subframes, residuals and CRCs. This validates
+   format structure, not physical CDJ playback compatibility. See
    [Analysis export transformation](usb-export-db.md#analysis-export-transformation)
    and [Source cue export](usb-export-db.md#source-cue-export).
 9. **Changed audio without new analysis.** If the audio content changed but
@@ -737,7 +869,7 @@ In loop order:
 
 - `estimate.copy_bytes`: source bytes for `Copy` actions, and for `Convert`
   actions the cached converted size or an estimate from duration (PCM at
-  44.1 kHz stereo 16-bit, or 40 kB/s for MP3, plus container overhead).
+  the target's rate and depth, stereo, or 40 kB/s for MP3, plus container overhead).
 - `asset_bytes`: analysis companions whose recipe changed and artwork whose
   source changed, rounded up to 4 KiB blocks.
 - `database_bytes`: the larger of the current database files and an
@@ -753,8 +885,10 @@ In loop order:
 
 `plan::preview` takes a read lease, refuses a stick with a pending journal
 ("This USB requires recovery before its space can be estimated. Sync it to
-recover."), and returns a plan with nothing to copy or stage when the no-op
-conditions of step 8 hold.
+recover."), and returns a plan with nothing to copy or stage when its no-op
+checks pass. Preview and export use the same catalog and history identity
+checks before deciding which audio can be reused. The preview also reports
+conflicting ratings before an export starts.
 
 ### Verify all files
 
@@ -794,7 +928,8 @@ populated one.
   `src-tauri/src/lib.rs` emits `devices:changed` when the set changes, and
   the Sync Manager refreshes on that event.
 - `RB_LITE_FAKE_VOLUMES` (`rbl_devices::FAKE_VOLUMES`) replaces real volumes
-  with a `:`-separated list of directories, for tests and development.
+  with a platform path list for tests and development. Use `:` between
+  paths on macOS and Linux, and `;` on Windows.
 
 ### Filesystems
 
@@ -806,6 +941,7 @@ No code path branches on FAT32 versus exFAT. What the code does:
 | macOS FAT32/exFAT drivers list names in NFD | `staged_files` maps each listed name back to the NFC name the databases use. `durable::rename` and `remove_tree` retry with the other normalization form (`name_forms`, `in_stored_form`). [OBS 2026-10-08, from the comments in `durable.rs`] |
 | No exclusive rename (FAT32 msdosfs, exFAT on macOS 26) | `durable::persist_new` checks that the target is absent, then does a plain rename. |
 | No `F_FULLFSYNC` on exFAT | Every flush goes through `durable::flush`, which falls back to `fsync` on macOS when the filesystem rejects the full flush (#283; `tests/stick_flush.rs`). |
+| Drive rejects the cache flush (#525, hypothesis) | On macOS `durable::flush` runs `fsync` first and fails on any error from it. Only then is `F_FULLFSYNC` asked, and an EIO or ENOTTY from it is a missing drive-cache barrier, like ENOTSUP (ENOTTY: macOS 13.0 has no `F_FULLFSYNC` handler for exFAT, as bitcoin/bitcoin#26455 logged as `fcntl F_FULLFSYNC failed: 25`): the pre-FSKit `msdosfs` driver returns a rejected `DKIOCSYNCHRONIZECACHE` as EIO. The rule lives in `durable::full_sync_after_fsync`, shared with the batched staging barrier below. |
 | AppleDouble `._` files | Data-only copies; `Publication::commit` and `finish` skip `._` paths. |
 | FAT time resolution and time zone | `published_at` adds 2 s of grace. A run's own commit skips the external-change check entirely (see below). Output receipts are taken from the stick after publication, so they record the filesystem's own precision. |
 | HFS+ | `ExportRoot::for_file_system` chooses `.PIONEER` on a blank volume [OBS, as recorded in [Root selection](usb-export-db.md#root-selection)]. |
@@ -819,7 +955,7 @@ No code path branches on FAT32 versus exFAT. What the code does:
   `rekordboxAgent`. Writes to the library itself wait for both, because the
   agent syncs the library.
 - `is_rekordbox_app_running()` checks for the app only. USB writes
-  (`reserve_export`, `write_export_with_phase`, and stick playlist edits in
+  (`reserve_export`, `write_export`, and stick playlist edits in
   `device_library.rs`) use this check. Its comment records that rekordbox
   rewrote a stick's databases within a minute of seeing the stick, while the
   agent changed no file on a stick [OBS 2026-10-09, rekordbox 7.2.14,
@@ -852,7 +988,11 @@ final names on the stick.
 1. `commit_retained` writes `.verification-required` into the stage, then
    `commit` checks the root's device and inode and validates the relative
    paths. It flushes every staged file, then every staged directory
-   (children before parents).
+   (children before parents). A destination the exporter found free
+   (`commit_retained_with_absent`) must still be free here, and again just
+   before intent is written. Export uses
+   `commit_retained_staged_with_absent`, which may batch these flushes on
+   macOS FAT (below).
 2. It writes `publication.json`, listing each path, whether a new image (or
    a staged move from `.moves.json`) exists, and whether a target existed.
    It renames the stage to `.rbxport-publication` (the journal) and flushes
@@ -865,7 +1005,7 @@ final names on the stick.
 4. With the marker present, the journal and `.previous` stay. The exporter
    verifies the published databases and calls `seal`, which writes the final
    manifest to the stick and a copy into the journal's `.sealed/`.
-5. `finalize` removes the marker, renames the journal to
+5. `finalize` renames the journal, including the verification marker, to
    `.rbxport-retired-*`, flushes the root, and deletes it. `rollback` instead
    writes a `.rollback` marker and restores every `.previous` image, undoes
    moves, and moves files the publication created into `.rejected/`. It is
@@ -879,21 +1019,96 @@ publication interval can hold a mixed generation until that happens. The
 format reference states the same limit under
 [Staging and publication](usb-export-db.md#staging-and-publication).
 
+#### Batched staging barriers on macOS FAT
+
+Staged audio, analysis and artwork are written without flushing. Serially,
+step 1 then issues an `F_FULLFSYNC` (a whole drive-cache flush) for every
+staged file and directory. On a stage whose `fstatfs` type is `msdos`
+(kernel or FSKit FAT driver), export instead gives each of them a blocking
+`fsync`, files then directories (children before parents, the stage last),
+followed by an `fsync` and one `F_FULLFSYNC` on the held stage directory, all before
+`publication.json` is written. Apple documents `F_FULLFSYNC` as an `fsync`
+followed by a flush of everything the drive has buffered, so the one barrier
+covers every `fsync` before it on the device.
+
+- Paths are opened one component at a time relative to the held stage, never
+  following a symlink, and each must be a file or directory on the stage's
+  device. The images synchronized are exactly the ones intent records.
+- An empty stage, any other filesystem (exFAT and APFS included), other
+  platforms, a path that cannot be admitted, an "unsupported" answer, or a
+  file or directory whose identity changes between admission and its `fsync`
+  falls back to the serial flushes in full. FAT derives inode numbers, so a
+  changed identity falls back rather than failing the export.
+- If the final `F_FULLFSYNC` answers EIO or ENOTTY right after the stage's own `fsync`
+  succeeded, the drive rejected the cache flush (#525). The batch does not
+  count that as a barrier: it falls back to the serial flushes in full, which
+  apply the same `durable::full_sync_after_fsync` rule to each file.
+- Any other `fsync` or `F_FULLFSYNC` error stops publication before intent
+  and names the path; an EIO from a per-entry `fsync` always does. Both calls
+  retry `EINTR`.
+- After batched barriers, the stage's image set and `.moves.json` must be
+  unchanged, and every expected-absent destination must still be free.
+
+Journal intent, the stage rename, every flush in `finish`, recovery,
+verification, rollback, finalize and retirement are unchanged. `commit` and
+`commit_retained` stay serial. Export logs `USB publication staging
+barriers` with `staged_synced` next to the `publication` save-phase timing.
+
+On a disposable `hdiutil` FAT32 image on macOS 26 (FSKit `msdos` driver),
+`fsync` and `F_FULLFSYNC` both succeed on files and directories, and inode
+numbers are stable across reopens, so the batch is admitted there
+(`staged_synced=true` in every batched round of the ignored
+`staged_barrier_fat_observation` test).
+
+What the serial barriers cost scales with how long one `F_FULLFSYNC` takes,
+since serial issues one per staged file and directory and the batch issues
+one in total. Two synthetic measurements, both with 300 staged files on
+disposable `hdiutil` FAT32 images, bracket it [OBS]:
+
+| Image (full-flush latency) | Serial barriers | Batched barriers |
+|---|---|---|
+| Cheap flush, about 0.1 ms | 64–76 ms warm (594 ms cold) | 127–134 ms |
+| Image on a RAID volume, about 0.5 s | 207 s and 247 s | 0.8 s and 1.9 s |
+
+With cheap flushes, the batch's extra descriptor walks cost about 60 ms more
+than they save, and the barriers were only 1–2% of a 4.5–7 s publication.
+That share belongs to that image, not to the change. Where each flush is
+slow, the serial barriers dominate and batching removes nearly all of them.
+No physical USB stick has been measured, so where a real stick's flush
+latency falls in this range, and therefore whether batching helps on real
+hardware, is [UNKNOWN].
+
+A crash check on fresh FAT32 images ran the batched sequence (310 staged
+files and 156 directories, plain `fsync`s, one `F_FULLFSYNC`). It then
+SIGKILLed the image's `diskimages-helper` and FSKit `msdos` instance with no
+further sync or unmount. After reattaching, all 310 files matched their
+recorded checksums in each of 3 rounds, and `fsck_msdos -n` found no errors
+beyond the expected dirty flag [OBS]. The check cannot tell a plain `fsync`
+apart from no sync at all: on this driver and image, data written without
+any sync, even from a still-open descriptor, was already in the image's
+backing file within a second, and it also survived the kill. It also cannot
+show what a real drive's cache keeps after power loss, because the backing
+file sits in the host's page cache. So whether FSKit's plain `fsync` reaches
+a physical device before returning remains [UNKNOWN]; correctness relies on
+POSIX `fsync` semantics plus the final `F_FULLFSYNC`.
+
 ### Recovery of an interrupted publication
 
 ```mermaid
 flowchart TD
     Start[recover / Publication::new] --> J{.rbxport-publication exists?}
     J -->|No| Clean[Delete leftover .rbxport-staging-* and .rbxport-retired-*]
-    J -->|Yes| Replay["finish(replay = true)"]
-    Replay --> Ext{check_external_changes: a target written after the journal and matching neither the new image nor .previous?}
+    J -->|Yes| Replay[Replay publication]
+    Replay --> Busy{Live SQLite rollback journal?}
+    Busy -->|Yes| Refuse[Keep the journal and any verification marker]
+    Busy -->|No| Ext{check_external_changes: a target written after the journal and matching neither the new image nor .previous?}
     Ext -->|No| Forward[Roll forward] --> Validate{.verification-required?}
     Validate -->|Yes| Verified{Independent verify succeeds?}
     Verified -->|Yes| Seal[finalize_pending] --> Clean
     Verified -->|No| Rollback[rollback_pending: restore previous generation]
     Validate -->|No: legacy journal| Clean
-    Ext -->|Retained or move journal| Refuse[Keep the journal; return the error]
-    Ext -->|Legacy journal, DeviceChanged| Aside[Publication::set_aside]
+    Ext -->|Move journal| Refuse
+    Ext -->|Legacy or retained journal, DeviceChanged| Aside[Publication::set_aside]
     Aside --> Gen{Was the last file changed by the other writer already published?}
     Gen -->|Yes| Finish[Finish the remaining entries]
     Gen -->|No| Back[Roll back: restore .previous, remove created files]
@@ -901,10 +1116,22 @@ flowchart TD
     Back --> Keep
 ```
 
+Recovery checks for live rollback journals before resuming a publication or
+restoring its previous files. For older intents that omitted the guard,
+recovery checks for the journal alongside any SQLite database in the intent.
+A rollback journal explicitly included as a file to restore or remove is
+handled with the other files in the intent.
+
 `set_aside` leaves the other writer's files as it wrote them. It keeps a
 `-wal` or `-shm` file only when the database next to it also belongs to the
 other writer. The stick's earlier versions go to `keep/previous` and files it
-had to move go to `keep/theirs`. If a new image is lost during replay, the
+had to move go to `keep/theirs`. A retained journal, one still awaiting its
+own verification, is settled the same way and then retired: the other writer
+has already taken one generation as its own, so the stick's earlier versions
+go to `keep/previous` instead of being verified against. [OBS, rekordbox 7.3,
+phase 15 case U4] An export killed at publication and then opened in
+rekordbox left the stick refused with `DeviceChanged` on `export.pdb` on every
+later sync while retained journals were refused here. If a new image is lost during replay, the
 journal is marked `.incomplete` and an error is returned. A lost image is
 never treated as a deletion.
 
@@ -920,8 +1147,10 @@ Cancellation is checked at the start, during preparation and hashing (every
 immediately before commit. A cancelled run returns `ExportError::Cancelled`.
 Dropping `Publication` deletes the stage (`impl Drop`). The stick keeps its
 previous generation. What may remain: the directories created in step 3, the
-`.rbxport-write.lock` file, finished entries in the local cache, and the
-result of any recovery that ran at the start. Once `publishing` is reported,
+`.rbxport-write.lock` file, finished converted entries in the local cache,
+and the result of any recovery that ran at the start. An unfinished internal
+conversion file is removed with its temporary directory; the destination
+stage is dropped. Once `publishing` is reported,
 the run cannot be cancelled.
 
 ### On unplug
@@ -949,7 +1178,13 @@ Sync Manager also leaves out sticks whose preview says there is not enough
 space. A stick that fills during staging fails the run with an I/O error
 ("Could not copy '…' to the USB"), and the stage is dropped. Commit needs no
 extra space because it only renames. A full local cache falls back to
-staging directly on the stick.
+conversion in the destination stage. Ordinary audio does not require an
+internal staging copy. Completed cache entries are reduced to 6 GiB before
+conversion, and a conversion staging file is capped at 2 GiB. Interrupted
+conversion directories are removed on the next cache prune. Managed cache
+files therefore use at most 8 GiB during a batch when cleanup succeeds,
+plus small receipt and filesystem metadata overhead. Destination staging
+still needs the space estimated by the planner.
 
 ### Conflicts that leave the stick unchanged
 
@@ -971,7 +1206,9 @@ stays as it was:
 | "… longer than export.pdb can hold" | row-length checks |
 | "A track being removed is still referenced by USB history" | `Snapshot::check_retained_history` |
 | "My Tag '…' changed on the USB" | `Snapshot::check_changes` |
+| "My Tags changed on USB track …" | `Snapshot::check_changes`: the track's tags differ from the last sync's, including all of them taken off, and this sync would write others |
 | "'…' has cue points added or changed on a player, and this sync would take it off the USB" | `Snapshot::check_removed_cues`, before the per-track loop and again in `check_changes`: a cue row added or changed on the stick since the last sync, on a track this sync takes off the stick. Rows on tracks the sync keeps are replaced by the library's (#522). Import does not clear it (no import rewrites `manifest.baseline`); keeping the track in the sync or deleting it from the USB does. |
+| "'…' has cue points in analysis changed since the last sync, and this sync would take it off the USB" | `analysis_cues::check_removed` checks legacy analysis companions before copying and again before publication. New exports record decoded cue fingerprints, so edits to unrelated sections do not block removal. An older receipt can establish whether its companion bytes changed. A changed companion with cues and an older receipt requires review before removal. |
 | "The export did not verify, so the USB was left as it was" | `verify_staged_incremental` |
 | "Exported media changed during sync", "The device changed during sync. Close other writers and retry." | step 33 |
 
@@ -1008,7 +1245,7 @@ as the stick, or a disposable stick named through `RBX_USB_STICK` /
 | `tests/on_stick.rs` | Library files that already live on the stick | `--test on_stick` |
 | `tests/legacy_rows.rs` | `export.pdb` row slots and folder positions that NXS-era players read (#182) | `--test legacy_rows` |
 | `tests/stick_flush.rs` | Every flush goes through `durable::flush` (#283) | `--test stick_flush` |
-| `tests/removable_media.rs` | Real FAT32, exFAT, HFS+ and journaled HFS+ disk images through `hdiutil`, each exported under the root the app chooses for it, including a sync to every volume at once. Skipped where `hdiutil` cannot attach an image. `RBX_REAL_USB=1` runs them on real sticks named `USB A` and `USB B` instead. | `--test removable_media` |
+| `tests/removable_media.rs` | Exports to mounted FAT32, exFAT, HFS+ and journaled HFS+ disk images, including a sync to every volume at once. The tests pass a captured destination identity to the export library via the same option used by the app. They cover stable identity across resyncs and refusal of an empty mount folder or a different volume at the same path (#778). `RBX_REAL_USB=1` uses disposable sticks named `USB A` and `USB B` for tests that use the shared volume list. The destination-replacement, large-cluster and dedicated HFS+ tests always use disk images. | `--test removable_media` |
 | `tests/device_library.rs` | Editing a stick's playlists | `--test device_library` |
 | `tests/pipeline.rs` | Analyse generated audio, author analysis, export, verify | `--test pipeline` |
 | `rbl-core` `durable` unit tests | Journal replay, retained generations, rollback, moves, set-aside, NFC/NFD, no exclusive rename | `RB_LITE_TEST=1 cargo test -p rbl-core` |
@@ -1111,7 +1348,7 @@ Before handing off, run the checks in [Testing](../development/testing.md#before
 | In place | A library file that already lives on the stick. It is pointed at, never copied, moved, or deleted. |
 | Stage | `.rbxport-staging-*`: where a run writes new files before commit. |
 | Journal | `.rbxport-publication/` with `publication.json`, `.previous/`, and while unverified `.verification-required`: commit intent that recovery completes or rolls back. |
-| Preparation cache | `PreparationCache` under the app's state directory: probes, conversions, and source copies shared across sticks. Disposable. |
+| Preparation cache | `PreparationCache` under the app's state directory: probes and bounded conversions shared across sticks. Ordinary audio is copied from source to the destination stage. Disposable. |
 | `DBID` | `djmdProperty.DBID` of the source library, stored in the manifest and the sync record. |
 | Root | `PIONEER/`, or `.PIONEER/` (hidden, chosen for blank HFS+ volumes). |
 

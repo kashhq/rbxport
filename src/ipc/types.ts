@@ -6,6 +6,10 @@
  * against the Rust view tests. Field names are camelCase to match
  * `#[serde(rename_all = "camelCase")]` on the Rust side.
  */
+import type { UpdateChannel } from "@/lib/preferences";
+
+/** A confirmed decoder load, distinct from selection and transport state. */
+export type LoadedTrack = readonly [id: string, loadId: number];
 
 /** One row of the track table. Kept flat and small: ~200 bytes of JSON. */
 export interface RowDto {
@@ -24,6 +28,14 @@ export interface RowDto {
   rating: number;
   /** 0 = not analysed, 1 = analysed. */
   analysed: number;
+  /**
+   * Analysis Lock (`djmdContent.Analysed` bit 0x80): rekordbox's lock icon in
+   * the status column. Left out when false, and for device and file rows,
+   * which have no collection lock.
+   */
+  analysisLocked?: boolean;
+  /** Native labels from the requested page; never replace stored dates. */
+  dateLabels?: Readonly<Record<string, string>>;
   dateAdded: string;
   releaseDate: string;
   /**
@@ -34,6 +46,11 @@ export interface RowDto {
   hotCues: RowCue[];
   /** Memory-cue and memory-loop start positions, in milliseconds. */
   memoryCues?: number[];
+  /**
+   * Each memory cue's own colour, in `memoryCues` order: `djmdCue.Color` 0-7,
+   * 255 for none. Absent when none has one.
+   */
+  memoryCueColours?: number[];
   artworkHue: number;
   /** Whether the backend can serve artwork for this track. */
   hasArtwork: boolean;
@@ -51,6 +68,8 @@ export interface RowDto {
   missing?: boolean;
   /** Extra database fields requested for visible browser columns. */
   extra?: Record<string, string | number | boolean | null>;
+  /** Selected Devices database row; Explorer and collection rows omit this. */
+  deviceSource?: DeviceTrackSource;
 }
 
 export type TrackSource =
@@ -163,6 +182,8 @@ export interface TreeNode {
    * whether or not anything sits under it yet. The Explorer's folders.
    */
   lazy?: true;
+  deviceAccess?: "editable" | "review" | "diagnostic";
+  deviceEditRevision?: string;
 }
 
 /** Why the library did not load at startup. */
@@ -240,7 +261,12 @@ export interface Diagnostics {
 
 /** Every command returns this shape on failure. */
 export interface AppErrorDto {
-  kind: "readOnly" | "notFound" | "malformed" | "cancelled" | "internal";
+  /**
+   * `conflict`: an Undo or Redo was refused because what it would write was
+   * changed since by something outside the history; nothing was written and
+   * the entry is gone (#506).
+   */
+  kind: "readOnly" | "notFound" | "malformed" | "cancelled" | "busy" | "conflict" | "internal";
   message: string;
   detail?: string;
 }
@@ -259,15 +285,33 @@ export interface AppErrorDto {
  */
 export type WaveformKind = "bands" | "bandsDetail" | "mono" | "monoDetail" | "colour" | "colourDetail";
 
+/**
+ * rekordbox's View › Color as `rekordbox3.settings` stores it, `null` where
+ * it has no value: `HotCueColorType` 1 CDJ, 2 COLD1, 3 COLD2, 4 COLORFUL;
+ * `ColorTypeV600` 0 BLUE, 1 RGB, 3 3Band.
+ */
+export interface RekordboxViewColors {
+  hotCueColorType: number | null;
+  waveformColorType: number | null;
+}
 
 export interface Backend {
   /** The installed rekordbox browseSetting.xml, when present. Read-only. */
   rekordboxBrowseSettings(): Promise<string | null>;
+  /** rekordbox's View › Color choices from rekordbox3.settings. Read-only. */
+  rekordboxViewColors(): Promise<RekordboxViewColors>;
+  /**
+   * The HOT CUE color exports draw uncoloured hot cues in: `cdj`, `cold1`,
+   * `cold2` or `colorful`, as View › HOT CUE color names them.
+   */
+  setHotCueColor(color: string): Promise<void>;
   librarySummary(): Promise<LibrarySummary>;
   /** Session-only escape hatch, available only when the native process opted in. */
   disableReadOnly(): Promise<void>;
   rememberScreenAssets(ids: string[], waveformKind: WaveformKind): Promise<void>;
   playlistTree(): Promise<TreeNode[]>;
+  /** Playlist rows bound to their loaded master, for selection-owned edits. */
+  playlistTreeSnapshot(): Promise<{ nodes: TreeNode[]; context: string | null }>;
   openView(spec: ViewSpec): Promise<ViewHandle>;
   fetchRows(viewId: number, offset: number, len: number, extraColumns?: readonly string[]): Promise<RowDto[]>;
   /** Ids between two row indices inclusive; used for shift-click across unfetched rows. */
@@ -342,12 +386,13 @@ export interface Backend {
    * there is anything to answer with. Without this the window sat on
    * "Loading…" forever, because the failed first attempt was never retried.
    *
-   * Returns an unsubscribe function.
+   * Returns an unsubscribe function. Native subscriptions also expose when
+   * the listener has registered.
    */
-  onLibraryReady(listener: () => void): () => void;
+  onLibraryReady(listener: () => void): (() => void) & { ready?: Promise<void> };
 
   /** Fires when the library could not be loaded, with the reason. */
-  onLibraryProblem(listener: (problem: LibraryProblem) => void): () => void;
+  onLibraryProblem(listener: (problem: LibraryProblem) => void): (() => void) & { ready?: Promise<void> };
 
   /**
    * Why the library did not load, or null while it is loading or loaded.
@@ -386,8 +431,9 @@ export interface Backend {
   /**
    * Fires after a cue edit with the id of the track whose cues changed.
    * A deck showing that track refetches its cues; nothing else has to move.
+   * Native registrations expose readiness so the initial read sees earlier edits.
    */
-  onCuesChanged(listener: (trackId: string) => void): () => void;
+  onCuesChanged(listener: (trackId: string) => void): (() => void) & { ready?: Promise<void> };
 
   /**
    * Fires after a grid edit, undo or redo with the id of the track whose
@@ -416,7 +462,8 @@ export interface Backend {
    * decodes, and `onAnalysisProgress` says when there is more of it. That
    * costs a second waveform pass, so a batch leaves it off.
    */
-  analyseTrack(trackId: string, mode?: "rekordbox" | "rbxport", settings?: AnalysisSettings, keyTag?: KeyDisplay, drawing?: boolean): Promise<AnalysisResult>;
+  analysisStages(): Promise<AnalysisStageDescriptor[]>;
+  analyseTrack(trackId: string, mode?: "rekordbox" | "rbxport", settings?: AnalysisSettings, keyTag?: KeyDisplay, drawing?: boolean, keyDisplay?: KeyDisplay): Promise<AnalysisResult>;
 
   /**
    * A track's whole beat grid, as raw bytes: seven per beat, a little-endian
@@ -428,17 +475,21 @@ export interface Backend {
    * is the expensive part; `parseBeatGrid` turns these bytes into typed arrays
    * and `beatsIn` slices the window being drawn.
    */
-  trackBeats(trackId: string): Promise<Uint8Array>;
+  trackBeats(trackId: string, deviceSource?: DeviceTrackSource): Promise<Uint8Array>;
 
   /**
    * The GRID panel's view of a track's grid: its tempo, how many beats,
    * whether there is anything to undo or redo, and whether it is locked.
    * Rejects as `notFound` for a track with no grid.
    */
-  gridState(trackId: string): Promise<GridState>;
+  /** Lock metadata for selected master IDs; one read transaction, no analysis-file read. */
+  anyAnalysisLocked(ids: readonly string[]): Promise<boolean>;
+  /** Some selected master row is not analysis-locked (enables Analyze Track and Analysis Lock On). */
+  anyAnalysisUnlocked(ids: readonly string[]): Promise<boolean>;
+  gridState(trackId: string, deviceSource?: DeviceTrackSource): Promise<GridState>;
 
   /** A track's cue points, ordered by position. */
-  trackCues(trackId: string): Promise<Cue[]>;
+  trackCues(trackId: string, device?: { path: string; format: DeviceFormat; trackId: number }): Promise<Cue[]>;
 
   /**
    * Asks for files and adds them to the library.
@@ -492,7 +543,7 @@ export interface Backend {
    * `m3u8`, or rekordbox's tab-separated `txt`. Resolves to how many tracks,
    * or null when cancelled.
    */
-  exportPlaylistFile(playlistId: string, name: string, format: "m3u8" | "txt"): Promise<number | null>;
+  exportPlaylistFile(playlistId: string, name: string, format: "m3u8" | "txt", kind?: TreeNode["kind"]): Promise<number | null>;
   /**
    * Imports a rekordbox XML collection chosen in the platform's file
    * dialog: its files into the library, its playlists, and the cues of each
@@ -520,6 +571,12 @@ export interface Backend {
    * playlist tree. Null when the dialog is cancelled.
    */
   chooseItunesLibrary(): Promise<ItunesLibrary | null>;
+  /**
+   * Reads the iTunes / Music `Library.xml` at `path`: the file saved as
+   * Preferences › Advanced › Database › iTunes Library File, read again each
+   * time the Sync Manager opens. Rejects when it is missing or not one.
+   */
+  itunesLibraryAt(path: string): Promise<ItunesLibrary>;
   /**
    * Imports the ticked iTunes playlists — `itunes:<index>` ids from an
    * {@link ItunesLibrary} tree — into the library, folders above them kept.
@@ -549,6 +606,8 @@ export interface Backend {
     deleteUnlistedMusic?: boolean,
     /** Convert incompatible USB copies; undefined preserves the source format. */
     compatibilityFormat?: "wav" | "aiff" | "mp3",
+    xdjR1Support?: boolean,
+    binding?: DirectExportBinding,
   ): Promise<ExportReport>;
 
   /**
@@ -556,7 +615,7 @@ export interface Backend {
    * beside what the stick already holds. A later sync keeps them unless
    * deleteUnlistedMusic is enabled.
    */
-  exportTracksToDevice(tracks: string[], destination: string, defaults?: StickDefaults, compatibilityFormat?: "wav" | "aiff" | "mp3"): Promise<ExportReport>;
+  exportTracksToDevice(tracks: string[], destination: string, defaults?: StickDefaults, compatibilityFormat?: "wav" | "aiff" | "mp3", xdjR1Support?: boolean, binding?: DirectExportBinding): Promise<ExportReport>;
 
   /**
    * rekordbox's reference browse categories and sort options: what a
@@ -582,6 +641,18 @@ export interface Backend {
 
   /** Opens an https address in the person's browser. */
   openUrl(url: string): Promise<void>;
+  /** The explicit cross-platform path mappings kept on this computer (#1057). */
+  getPathMappings(): Promise<PathMappingsState>;
+  /** Unresolved source roots; with `parent`, that root's child folders. */
+  discoverPathRoots(parent?: string): Promise<PathRoot[]>;
+  /** What a draft rule list would do, without saving or writing anything. */
+  previewPathMappings(rules: PathRule[]): Promise<PathMappingPreview>;
+  /** Keeps the rules on this computer and re-resolves the library; rejects an invalid or duplicate rule. */
+  savePathMappings(rules: PathRule[]): Promise<PathMappingsState>;
+  /** What writing the saved rules into the library would change; writes nothing. */
+  planMappedPathWrite(): Promise<MappedPathWritePlan>;
+  /** The only call that writes mapped paths into the library; refused unless `confirm` is true. */
+  writeMappedPaths(request: { confirm: boolean; backup: boolean; expectedTracks: number }): Promise<MappedPathWriteReport>;
   /** The backups this app has taken, newest first. */
   listBackups(): Promise<Backup[]>;
   /** The configured directory, including before the first backup exists. */
@@ -598,8 +669,11 @@ export interface Backend {
   /** Persist the default folder used for future backups. Existing files stay where they are. */
   setBackupDirectory(directory: string): Promise<string>;
   deleteBackup(path: string): Promise<void>;
-  /** Called after each track of an export, while one runs. Returns its own unsubscribe. */
-  onExportProgress(listener: (progress: ExportProgress) => void): () => void;
+  /**
+   * Reports progress while an export runs and returns its own unsubscribe.
+   * Native registration can finish asynchronously. Synchronous backends omit readiness.
+   */
+  onExportProgress(listener: (progress: ExportProgress) => void): (() => void) & { ready?: Promise<void> };
   exportProgress(): Promise<ExportProgress[]>;
   /** Called per track while an XML collection is being imported (done of total). */
   onImportProgress(listener: (progress: ExportProgress) => void): () => void;
@@ -616,8 +690,9 @@ export interface Backend {
   /**
    * Called when a volume is mounted or unmounted, so the panel can refresh
    * without waiting for focus or a click. Returns its own unsubscribe.
+   * Native registrations expose readiness so the initial scan can catch up.
    */
-  onDevicesChanged(listener: () => void): () => void;
+  onDevicesChanged(listener: () => void): (() => void) & { ready?: Promise<void> };
 
   /**
    * Native menu clicks, as the item's id.
@@ -628,7 +703,11 @@ export interface Backend {
   onMenu(listener: (id: string) => void): () => void;
 
   /** Rebuilds the native application menu with the active UI translations. */
-  setMenuLabels(labels: Readonly<Record<string, string>>): Promise<void>;
+  setMenuLabels(labels: Readonly<Record<string, string>>, released: readonly string[]): Promise<void>;
+  setKeyboardCapture(active: boolean): Promise<void>;
+
+  /** Current playlist/device destinations for native menu submenus. */
+  setMenuTargets(targets: Readonly<Record<string, readonly { id: string; name: string }[]>>): Promise<void>;
 
   /** Greys or enables native menu items by id (the Track and Playlist menus). */
   setMenuEnabled(items: Readonly<Record<string, boolean>>): Promise<void>;
@@ -656,7 +735,7 @@ export interface Backend {
    * interface (the first one when none is given) and serves the library to
    * every player that asks. Refused, with the reason, while rekordbox runs.
    */
-  startLinkExport(iface?: string, settings?: LinkDeviceSettings, keySort?: "alphabetical" | "musical"): Promise<LinkStatus>;
+  startLinkExport(iface?: string, settings?: LinkDeviceSettings, keySort?: "alphabetical" | "musical", exportName?: string): Promise<LinkStatus>;
   stopLinkExport(): Promise<LinkStatus>;
   /** Tells a CDJ on the link to load a specific track from our library. */
   loadTrackOnLink(playerNumber: number, trackId: string): Promise<void>;
@@ -668,6 +747,19 @@ export interface Backend {
   takeLinkMasterTempo(): Promise<LinkStatus>;
   /** Called as LINK turns on or off and as the players change. */
   onLinkStatus(listener: (status: LinkStatus) => void): () => void;
+  /** Visible rows sharing a file with a confirmed loaded deck (bounded to128 rows,2 decks). */
+  loadedRows(rows: readonly string[], tracks: readonly LoadedTrack[]): Promise<string[]>;
+  /**
+   * The tracks the track list colours as played, by id: those the deck
+   * recorded a play of, and while LINK is on those a player added to its
+   * history (#540).
+   */
+  playedTracks(): Promise<string[]>;
+  /** Coloring of played tracks › RESET: nothing is coloured as played. */
+  resetPlayedTracks(): Promise<void>;
+  setResetLinkColorsOnExit(reset: boolean): Promise<void>;
+  /** Called as the played tracks change; LINK turning on or off is `onLinkStatus`. */
+  onPlayedChanged(listener: () => void): () => void;
 
   /**
    * The decks.
@@ -691,12 +783,19 @@ export interface Backend {
   deckSeek(deck: DeckId, positionMs: number): Promise<void>;
   /** Moves the playhead by `byMs` from where the engine has it now. */
   deckMove(deck: DeckId, byMs: number): Promise<void>;
+  /** Count grid beats from the engine's head when the command arrives. */
+  deckMoveGrid(deck: DeckId, gridTimesMs: number[], beats: number): Promise<void>;
   /**
    * Sets a loop between two points and turns it on. A head already past
    * the out point goes back to the in point. The deck rounds at the out
    * point itself, on the frame, with nothing faded at the seam.
    */
   deckSetLoop(deck: DeckId, inMs: number, outMs: number): Promise<void>;
+  /** Move loop bounds and the engine head together by grid-derived distances. */
+  deckMoveLoop(deck: DeckId, inMs: number, outMs: number, headByMs: number,
+    gridTimesMs: number[], beats: number): Promise<void>;
+  /** Arm a saved Kind-4 memory loop, or pass nulls to run straight through. */
+  deckSetActiveLoop(deck: DeckId, inMs: number | null, outMs: number | null): Promise<void>;
   /** RELOOP (on): back in from the in point. EXIT (off): out, the range kept. */
   deckLoopActive(deck: DeckId, on: boolean): Promise<void>;
   deckClearLoop(deck: DeckId): Promise<void>;
@@ -723,14 +822,19 @@ export interface Backend {
   /** Choose one, or `null` for the system's own. Takes effect on the next play. */
   setAudioDevice(device: string | null): Promise<void>;
   /**
-   * Asks the download server for the newest version.
+   * Moves updates to `channel`, dropping a download it does not carry that is
+   * not in place yet.
+   */
+  setUpdateChannel(channel: UpdateChannel): Promise<void>;
+  /**
+   * Asks the download server for the newest version on `channel`.
    *
    * `version` is null when this build is the newest; otherwise `changes`
    * holds the release notes between the two, newest first, and the update is
    * held for `downloadUpdate`. `ready` says when that version was already
    * downloaded this run, so there is nothing to fetch again.
    */
-  checkForUpdate(): Promise<UpdateCheck>;
+  checkForUpdate(channel: UpdateChannel): Promise<UpdateCheck>;
   /** A completed download held by this process, without asking the network. */
   readyUpdate(): Promise<UpdateReady | null>;
   /**
@@ -845,15 +949,28 @@ export interface Backend {
   /**
    * A page of the Missing File Manager's list, `limit` tracks from `offset`.
    * `rescan` checks every track's file again; otherwise the page comes from
-   * the last check.
+   * the last check. `keepOrder` makes such a check keep the list's sorted
+   * order, as rekordbox's list keeps it after a relocate or delete.
    */
-  missingTracks(offset: number, limit: number, rescan: boolean): Promise<MissingTracks>;
+  missingTracks(offset: number, limit: number, rescan: boolean, keepOrder?: boolean, snapshot?: string): Promise<MissingTracks>;
+  /**
+   * Whether a track's file is gone, looked at now: rekordbox looks again
+   * at the one row selected (`BrowseBasicView::updateMissingStatus`).
+   * `null` for an id that is not a collection track.
+   */
+  trackMissing(trackId: string): Promise<boolean | null>;
+  /**
+   * A click on a Missing File Manager column heading: the list, as it
+   * stands, sorted by that column, forwards or backwards, rekordbox's way
+   * (`relocate::sorted_rows`).
+   */
+  sortMissingTracks(column: MissingColumn, forwards: boolean, snapshot?: string): Promise<void>;
   /**
    * The Missing File Manager's Delete: the missing tracks named, or every
-   * missing track when `tracks` is null, leave the collection and every
+   * still-missing track in this scan when `tracks` is null, leave the collection and every
    * playlist. Resolves to how many went.
    */
-  removeMissingTracks(tracks: string[] | null): Promise<number>;
+  removeMissingTracks(tracks: string[] | null, snapshot?: string): Promise<number>;
   /**
    * Collection tracks that have never been analysed and whose file is there,
    * a page of at most `limit` (1 to 128) scanned from row `from`. Ask again
@@ -870,21 +987,22 @@ export interface Backend {
    */
   chooseRelocateFile(title: string, fileName: string, folder: string | null): Promise<string | null>;
   /**
-   * Points a track at `path`. Resolves to false, writing nothing, when the
-   * collection already holds that file.
+   * Points a missing track at a free file and reports skipped destinations.
    */
-  relocateTrack(trackId: string, path: string): Promise<boolean>;
+  relocateTrack(trackId: string, path: string, snapshot?: string): Promise<RelocateReport>;
+  /** Freeze missing members of a browser selection before any picker opens. */
+  beginBrowserRelocation(tracks: string[], context: string): Promise<string>;
   /**
    * The named tracks whose file is missing, in the order named; at most 128
    * are looked at per call.
    */
-  relocationTargets(tracks: string[]): Promise<MissingTrack[]>;
+  relocationTargets(tracks: string[], snapshot?: string): Promise<MissingTrack[]>;
   /**
    * Relocate's "find other missing file using the location of this track":
    * each named missing track found where it would be had it moved from
    * `from` to `to` is pointed there. Resolves to how many were found.
    */
-  relocateByLocation(tracks: string[], from: string, to: string): Promise<number>;
+  relocateByLocation(tracks: string[], from: string, to: string, snapshot?: string): Promise<RelocateReport>;
 
   /**
    * Points missing tracks at a file of the same name found under the search
@@ -892,7 +1010,9 @@ export interface Backend {
    * when `tracks` is null. A track whose name is found nowhere is left
    * missing.
    */
-  autoRelocate(search: RelocateSearch, tracks: string[] | null): Promise<RelocateReport>;
+  autoRelocate(search: RelocateSearch, tracks: string[] | null, snapshot?: string): Promise<RelocateReport>;
+  onRelocateProgress(listener: (progress: RelocateProgress) => void): (() => void) & { ready?: Promise<void> };
+  cancelAutoRelocate(id: string): Promise<void>;
 
   /** Opens a folder picker; null when it is cancelled. */
   pickFolder(title: string): Promise<string | null>;
@@ -924,6 +1044,10 @@ export interface Backend {
    * manager over itself instead.
    */
   openSyncWindow(): Promise<boolean>;
+  /** Opens the existing main-owned manager; true only after it is shown. False in a browser. */
+  openMissingFiles(): Promise<boolean>;
+  onMissingFilesRequested(listener: (id: string) => void): () => void;
+  missingFilesReady(id: string, opened: boolean): Promise<boolean>;
   openReportWindow(): Promise<boolean>;
   reportAttachment(): Promise<string>;
   openReportAttachment(attachment: string): Promise<void>;
@@ -937,6 +1061,7 @@ export interface Backend {
     destinations: string[],
     deleteUnlistedMusic?: boolean,
     compatibilityFormat?: "wav" | "aiff" | "mp3",
+    xdjR1Support?: boolean,
   ): Promise<SyncEstimate[]>;
 
   /**
@@ -949,10 +1074,7 @@ export interface Backend {
     destinations: string[],
     /** What a stick with no settings of its own is given; see `StickDefaults`. */
     defaults: StickDefaults | undefined,
-    /**
-     * Automatic synchronization: recorded on each stick, so that when it is
-     * next plugged in the same playlists are written to it again unasked.
-     */
+    /** Override the automatic sync flag on every destination. Omit it to keep each device's saved flag. */
     automatic?: boolean,
     ejectAfterSync?: boolean,
     /** Remove RBXport-exported music outside the playlists being synced. */
@@ -961,13 +1083,16 @@ export interface Backend {
     compatibilityFormat?: "wav" | "aiff" | "mp3",
     /** Read every exported asset instead of trusting unchanged receipts. */
     verifyAll?: boolean,
+    xdjR1Support?: boolean,
+    expectedVolumeIds?: Record<string, string>,
+    migration?: SyncMigrationBinding,
   ): Promise<SyncDeviceReport[]>;
 
   /** Missing source audio in the exact playlists selected for USB export. */
   validateExportFiles(playlists: string[]): Promise<MissingExportFile[]>;
 
   /** Safely eject a mounted USB device; fails if it is in use. */
-  ejectDevice(path: string): Promise<void>;
+  ejectDevice(path: string, volumeId?: string): Promise<void>;
 
   /**
    * Erases every partition on the stick, then formats it as one FAT32
@@ -981,9 +1106,11 @@ export interface Backend {
   /**
    * Brings cues and grids, play history, CDJ/mixer settings and changed ratings
    * back from a stick. `unchanged` counts tracks whose cues and grid already
-   * match the library; they are not rewritten.
+   * match the library; they are not rewritten. `uncountedHistoryPlays`
+   * counts plays added to Histories from a stick without verified history
+   * tracking, whose DJ Play Count was left unchanged.
    */
-  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[] }>;
+  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[]; ambiguousHistoryOrder?: string[]; conflictingHistories?: string[]; uncountedHistoryPlays?: number }>;
 
   /**
    * An intelligent playlist's rule, for the editor; an empty "all" for a
@@ -1006,6 +1133,13 @@ export interface Backend {
   filterValues(spec: ViewSpec): Promise<FilterValues>;
 
   /**
+   * The eight track colours' names, 1 to 8 at indices 0 to 7: the library's
+   * own (`djmdColor.Commnt`) where it renamed one, the stock name otherwise.
+   * Read through `useColorNames`, which asks again on `onLibraryChanged`.
+   */
+  colorNames(source?: Pick<DeviceTrackSource, "path" | "format">): Promise<string[]>;
+
+  /**
    * What a selected device's six tabs show: the display settings a player
    * reads from `DEVSETTING.DAT`, and the name, browse categories, sort
    * options, sub-column and colour comments in `exportLibrary.db`. A stick
@@ -1013,6 +1147,19 @@ export interface Backend {
    * flags clear.
    */
   deviceSettings(path: string): Promise<DeviceSettings>;
+  inspectDeviceCatalogs(path: string, reviewMigration?: boolean, volumeId?: string): Promise<CatalogInspection>;
+  applyDevicePlaylistMigration(path: string, volumeId: string, revision: string, excluded: MigrationChoice[]): Promise<string>;
+  recoverDeviceCatalogs(path: string, volumeId: string): Promise<void>;
+  reviewDeviceDuplicates(path: string, volumeId: string): Promise<DeviceDuplicatePreview>;
+  removeDeviceDuplicates(path: string, volumeId: string, revision: string, selected: number[]): Promise<number>;
+  deviceCatalogBackups(path: string, volumeId: string): Promise<DeviceCatalogBackup[]>;
+  backupDeviceCatalogs(path: string, volumeId: string): Promise<void>;
+  previewDeviceCatalogRestore(path: string, volumeId: string): Promise<string>;
+  restoreDeviceCatalogs(path: string, volumeId: string, backupId: string, revision: string): Promise<void>;
+  deviceLibraryBackups(path: string, volumeId: string): Promise<LocalDeviceBackups>;
+  setDeviceLibraryBackupOnEject(path: string, volumeId: string, enabled: boolean): Promise<void>;
+  backupDeviceLibrary(path: string, volumeId: string): Promise<void>;
+  restoreDeviceLibrary(path: string, volumeId: string, backupId: string, revision: string, audioFolder: string | null): Promise<void>;
   /**
    * Gives a stick that holds an export but no DEVSETTING.DAT the DJ System
    * defaults, as rekordbox does when its device panel opens; a stick that
@@ -1020,7 +1167,8 @@ export interface Backend {
    */
   writeDeviceDefaults(path: string, defaults: StickDefaults): Promise<DeviceSettings>;
   /** Writes them back and resolves to what the stick now holds. */
-  saveDeviceSettings(path: string, settings: DeviceSettings): Promise<DeviceSettings>;
+  saveDeviceSettings(path: string, settings: DeviceSettings, observed: DeviceSettings): Promise<DeviceSettings>;
+  jogImage(path: string | null, volumeId: string | null, action: JogImageAction, source?: string): Promise<JogImageState>;
   /**
    * Gives a stick with no database the folders rekordbox creates on connect
    * (an empty database from `defaults`), and reads its settings back. A
@@ -1044,12 +1192,18 @@ export interface Backend {
    * tree. A stick with neither answers with none.
    */
   deviceLibraries(path: string): Promise<DeviceLibrary[]>;
+  /** Maps collection track ids to rows already in one of a stick's libraries. */
+  devicePlaylistCollectionTracks(path: string, format: DeviceFormat, tracks: string[]): Promise<(string | null)[]>;
   /**
-   * Changes one library's playlists on a stick, as rekordbox's Devices tree
-   * does: that library only, never the other. Resolves to the playlist or
-   * folder the edit was about (the new one for a create).
+   * Changes a logical device playlist against its browser revision. The
+   * format selects the physical catalog used for row lookups.
    */
-  devicePlaylistEdit(path: string, format: DeviceFormat, edit: DevicePlaylistEdit): Promise<DevicePlaylistEditResult>;
+  devicePlaylistEdit(path: string, format: DeviceFormat, edit: DevicePlaylistEdit, revision?: string): Promise<DevicePlaylistEditResult>;
+  /** Analyse files already on this stick and add them to an existing device playlist in one publication. */
+  devicePlaylistAddFiles(path: string, format: DeviceFormat, playlist: string, tracks: readonly string[], options?: { xdjR1Support: boolean; keyDisplay: KeyDisplay; revision?: string }): Promise<DevicePlaylistEditResult>;
+  devicePlaylistAddCollection(path: string, format: DeviceFormat, playlist: string, tracks: readonly string[], options: {
+    revision: string; duplicates: boolean; compatibilityFormat?: "wav" | "aiff" | "mp3" | undefined; xdjR1Support: boolean;
+  }): Promise<DevicePlaylistEditResult>;
   /**
    * The rows of `tracks` whose track a stick playlist already holds, each
    * once: what rekordbox asks Add or Skip about before adding. Only reads.
@@ -1061,15 +1215,19 @@ export interface Backend {
    * stick playlist's tracks in its order. `missing` says what happens to a
    * track the collection does not have: `copy` copies its file to
    * `PioneerDJ/Imported from Device` in the Music folder and imports it
-   * (never over an existing file), `matched` leaves it out, `cancel`
-   * imports nothing. Writes the user's library; the stick is only read.
+   * (never over an existing file), with the stick's BPM, key, analysis
+   * files and cues, `matched` leaves it out, `cancel` imports nothing.
+   * `destination` is the folder picked with Change… for the copies, an
+   * existing folder; null or absent for `PioneerDJ/Imported from Device`.
+   * Writes the user's library; the stick is only read.
    */
-  devicePlaylistImport(path: string, format: DeviceFormat, id: string, missing: DeviceImportMissing): Promise<DevicePlaylistImportResult>;
+  devicePlaylistImport(path: string, format: DeviceFormat, id: string, missing: DeviceImportMissing, destination?: string | null): Promise<DevicePlaylistImportResult>;
   /**
    * What Import Playlist would copy for one of a stick's playlists, for the
-   * question rekordbox asks first. Only reads.
+   * question rekordbox asks first, copying to `destination` (see
+   * `devicePlaylistImport`). Only reads.
    */
-  devicePlaylistImportPlan(path: string, format: DeviceFormat, id: string): Promise<DevicePlaylistImportPlan>;
+  devicePlaylistImportPlan(path: string, format: DeviceFormat, id: string, destination?: string | null): Promise<DevicePlaylistImportPlan>;
 
   /**
    * One track's full record: what the information panel's Summary and Info
@@ -1079,6 +1237,9 @@ export interface Backend {
    * are wanted for one track at a time. About 1 KB.
    */
   trackDetails(trackId: string): Promise<TrackDetails>;
+  trackPlaylists(trackId: string): Promise<RelatedPlaylist[]>;
+  /** The history sessions that played a track, for the browser header's path list. */
+  trackHistories(trackId: string): Promise<RelatedPlaylist[]>;
 
   /**
    * Several tracks for the information panel's multiple selection: the
@@ -1089,6 +1250,12 @@ export interface Backend {
 
   /** What the Info tab's Key and Genre dropdowns offer: what the library holds. */
   trackLookups(): Promise<TrackLookups>;
+
+  /**
+   * The My Tags every one of `trackIds` has: what the My Tag panel ticks.
+   * rekordbox ticks a tag only when all the selected tracks carry it.
+   */
+  selectionMyTags(trackIds: readonly string[]): Promise<string[]>;
 }
 
 /** Which deck. Two, named rather than indexed, as the mixer is. */
@@ -1339,10 +1506,33 @@ export interface Device {
   volumeId: string;
   /** What is already on it, null when it holds no export. */
   export: DeviceExport | null;
+  /** An export is writing to it, so what it holds could not be read. */
+  busy?: boolean;
+  /**
+   * The OS lists the drive but refuses this app its contents (on macOS, the
+   * Removable Volumes permission), so it only looks empty.
+   */
+  accessDenied?: boolean;
+  /** Reading the drive failed for a reason other than a refusal, so what it holds is unknown. */
+  unreadable?: boolean;
+}
+
+/** A direct export resumed after confirming a catalog review. */
+export interface DirectExportBinding {
+  volumeId: string;
+  libraryContext: string;
+  catalogRevision: string;
+}
+
+export interface SyncMigrationBinding {
+  libraryContext: string;
+  catalogRevisions: Record<string, string>;
 }
 
 /** One of the two libraries a stick can hold: `export.pdb` or `exportLibrary.db`. */
 export type DeviceFormat = "deviceLibrary" | "oneLibrary";
+
+export interface DeviceTrackSource { path: string; format: DeviceFormat; trackId: number }
 
 /** A library on a stick, for the Devices tree. */
 export interface DeviceLibrary {
@@ -1351,6 +1541,8 @@ export interface DeviceLibrary {
   tracks: number;
   /** Playlists and folders in tree order. */
   nodes: DeviceLibraryNode[];
+  logical?: boolean;
+  editRevision?: string | null;
 }
 
 export interface DeviceLibraryNode {
@@ -1372,10 +1564,12 @@ export interface DeviceLibraryNode {
 export type DevicePlaylistEdit =
   | { kind: "create"; parent: string; name: string; folder: boolean }
   | { kind: "rename"; id: string; name: string }
+  | { kind: "move"; id: string; parent: string; index: number }
   | { kind: "delete"; id: string }
   /** `duplicates`: rekordbox's "Add" (true) or "Skip" (false, the default). */
   | { kind: "add"; playlist: string; tracks: string[]; duplicates?: boolean }
-  | { kind: "remove"; playlist: string; tracks: string[] };
+  | { kind: "remove"; playlist: string; tracks: string[] }
+  | { kind: "reorder"; playlist: string; tracks: string[] };
 
 export interface DevicePlaylistEditResult {
   id: string;
@@ -1400,6 +1594,10 @@ export interface DevicePlaylistImportResult {
   missing: number;
   /** Files copied to the computer and added to the collection. */
   copied: number;
+  /** Tracks given the stick's BPM, key, analysis files and cues on this attempt. */
+  analysed: number;
+  /** Tracks whose analysis import failed on this attempt. */
+  analysisFailed: number;
   /** Nothing was imported because a track was missing and the choice was to cancel. */
   cancelled: boolean;
 }
@@ -1474,8 +1672,12 @@ export interface SyncDeviceReport {
 }
 
 export interface MissingExportFile {
+  /** Collection identity; distinct tracks may have the same title and path. */
+  id: string;
   title: string;
   path: string;
+  /** Only containing playlists in the requested export, in tree order. */
+  playlists: { id: string; path: string }[];
 }
 
 /** One playlist a stick was last synced with. */
@@ -1519,6 +1721,8 @@ export interface DeviceSyncState {
   /** The playlist names in its export, folders left out; empty without one. */
   onDevice: string[];
   libraries?: { name: string; nodes: { id: string; parentId: string; name: string; folder: boolean }[] }[];
+  catalogState?: CatalogInspection["state"];
+  catalogDifferences?: CatalogDifference[];
   /**
    * The stick asks to be synced again when it is plugged in — its sync
    * record's Automatic synchronization, and the record is this library's.
@@ -1646,6 +1850,33 @@ export interface BackupProgress {
   path: string | null;
 }
 
+/** One stored source root and the local folder it stands for. */
+export interface PathRule { source: string; target: string }
+/** `narrow` lies inside `broad`; the narrower rule wins for its tracks. */
+export interface PathOverlap { broad: PathRule; narrow: PathRule }
+export interface PathMappingsState { rules: PathRule[]; overlaps: PathOverlap[]; warning: string | null }
+export interface PathRoot { source: string; tracks: number; missing: number; samples: string[] }
+export interface PathTranslation { stored: string; local: string; found: boolean }
+export interface PathRuleCount { tracks: number; found: number; missing: number }
+export interface PathMappingPreview {
+  total: number; mapped: number; mappedFound: number; mappedMissing: number;
+  foundBefore: number; missingBefore: number; foundAfter: number; missingAfter: number;
+  samples: PathTranslation[];
+  /** Parallel to the draft rules array. */
+  perRule: PathRuleCount[];
+  overlaps: PathOverlap[];
+}
+export interface MappedPathChange { id: string; before: string; after: string }
+export interface MappedPathSkipCounts { noFile: number; cloudShared: number; unstorable: number }
+export interface MappedPathWritePlan { tracks: number; samples: MappedPathChange[]; skipped: MappedPathSkipCounts }
+export interface MappedPathWriteReport {
+  written: number;
+  skipped: number;
+  skippedBy: MappedPathSkipCounts & { changed: number };
+  /** The backup taken first; null when none was requested. */
+  backup: string | null;
+}
+
 export interface Backup {
   createdAt: number;
   includesAnalysis: boolean;
@@ -1675,13 +1906,24 @@ export interface ExportProgress {
   upToDate?: boolean;
   path: string;
   warningsCount?: number;
-  state: "preparing" | "planning" | "recovering" | "checking" | "converting" | "copying" | "database" | "verifying" | "publishing" | "finalizing" | "ejecting" | "done" | "failed" | "cancelled";
+  state: "preparing" | "planning" | "recovering" | "checking" | "converting" | "copying" | "database" | "verifying-all" | "verifying" | "publishing" | "finalizing" | "ejecting" | "done" | "failed" | "cancelled";
   done: number;
   total: number;
   title: string;
 }
 
 /** Results selected for replacement, and timing options for this batch. */
+export interface AnalysisStageDescriptor {
+  id: string;
+  label: string;
+  description: string;
+  requires: string[];
+  produces: string[];
+  defaultEnabled: boolean;
+  requiresFullTrack: boolean;
+  revision: string;
+}
+
 export interface AnalysisSettings {
   bpmGrid: boolean;
   key: boolean;
@@ -1690,10 +1932,16 @@ export interface AnalysisSettings {
   maxBpm: number;
   /** Add a memory cue on the new grid's first beat unless one is there. */
   firstBeatCue: boolean;
+  /** Explicit selected stage order; omitted callers retain the legacy preset. */
+  stageOrder?: string[];
+  extensionStages?: string[];
+  stageSettings?: Record<string, unknown>;
 }
 
 /** What analysing one track found, now written to the library. */
 export interface AnalysisResult {
+  analysisArtifacts?: Record<string, unknown>;
+  completedStages?: string[];
   trackId: string;
   /** Key-only analysis preserves the existing analysed marker. */
   analysed?: number;
@@ -1782,7 +2030,7 @@ export interface XmlImportReport {
 export type ConfirmReplace = (names: readonly string[]) => Promise<boolean>;
 
 /**
- * The stored Auto Relocate Search Folders (not shown in Preferences): the
+ * The enabled Auto Relocate Search Folders in Preferences: the
  * user's folders (empty unless Specified user folders is ticked), then the
  * Music, Movies/Videos and Desktop folders where ticked.
  */
@@ -1793,8 +2041,21 @@ export interface RelocateSearch {
   desktop: boolean;
 }
 
-/** What an automatic relocate did. */
+export interface RelocateProgress {
+  id: string;
+  done: number;
+  total: number;
+  path: string;
+  saving: boolean;
+}
+
+/** Outcome shared by the picker, same-location search and Auto Relocate. */
 export interface RelocateReport {
+  cancelled: boolean;
+  unsearched: number;
+  inaccessible: number;
+  unsupported: string[];
+  googleDriveNotice: boolean;
   relocated: number;
   /** Missing tracks for which nothing was found. */
   unresolved: number;
@@ -1847,7 +2108,12 @@ export interface UnanalysedTracks {
   next: number | null;
 }
 
+/** A Missing File Manager column, by its heading. */
+export type MissingColumn = "title" | "artist" | "album" | "location";
+
 export interface MissingTracks {
+  /** Identifies this scan and its library, including pages not yet displayed. */
+  snapshot: string;
   /** Every missing track, not just the ones in this page. */
   total: number;
   tracks: MissingTrack[];
@@ -1880,16 +2146,36 @@ export interface EditHistoryState {
   canRedo: boolean;
   undoLabel: string | null;
   redoLabel: string | null;
+  /** Only an edit made with "Write metadata edits to the audio file's tags" on. */
+  tagWrite?: TagWriteReport;
+}
+
+/** What an edit did with the audio files' tags (#1238). */
+export interface TagWriteReport {
+  /** Files that now hold the edit. */
+  written: number;
+  /** Files that already held it, and were left alone. */
+  unchanged: number;
+  /** Files whose tag was not written, though the library was edited. */
+  skipped: { name: string; reason: string }[];
+}
+
+export interface CreatedPlaylist {
+  id: string;
+  generation: number;
 }
 
 export interface Edits {
   /** `index` is the place among `parent`'s children; omitted, it goes last. */
   createPlaylist(name: string, parent: string, index?: number): Promise<number>;
-  /** Create New Intelligent Playlist: a rule under `parent`. */
-  createSmartPlaylist(name: string, parent: string, rule: SmartRule): Promise<number>;
+  /** Same ordinary create, with the exact saved row for pane-local selection. */
+  createPlaylistWithResult(name: string, parent: string, index: number | undefined, context: string): Promise<CreatedPlaylist>;
+  /** Create New Intelligent Playlist: a rule under `parent`, at `index` among its children (omitted, last). */
+  createSmartPlaylist(name: string, parent: string, rule: SmartRule, index?: number): Promise<number>;
   /** Replaces an intelligent playlist's rule. */
   setSmartRule(playlist: string, rule: SmartRule): Promise<number>;
-  createFolder(name: string, parent: string): Promise<number>;
+  /** `index` is the place among `parent`'s children; omitted, it goes last. */
+  createFolder(name: string, parent: string, index?: number): Promise<number>;
   renamePlaylist(id: string, name: string): Promise<EditHistoryState>;
   /**
    * Moves a playlist or folder under `parent`.
@@ -1898,14 +2184,27 @@ export interface Edits {
    * the node has been lifted out of wherever it was. Omitted, it is appended.
    */
   movePlaylist(id: string, parent: string, index?: number): Promise<EditHistoryState>;
+  /**
+   * Sort Items: the children of `folder` (`TREE_ROOT` for the Playlists
+   * heading) put in name order, one level, playlists and folders together,
+   * by the ICU collation rekordbox uses for `language` (a BCP 47 tag, the
+   * UI's language). One Undo step; a folder already in order is not written
+   * and records nothing.
+   */
+  sortItems(folder: string, language?: string): Promise<EditHistoryState>;
   deletePlaylist(id: string): Promise<EditHistoryState>;
+  /** Exact confirmed local forest under the Playlists heading. */
+  playlistDeletionContext(): Promise<string>;
+  deletePlaylistChildren(roots: string[], expected: string[], context: string): Promise<EditHistoryState>;
   undoEdit(): Promise<EditHistoryState>;
   redoEdit(): Promise<EditHistoryState>;
   /**
    * Adds tracks to the end of a playlist. A track the playlist already holds
    * is left out unless `allowDuplicates` is true, which adds it again.
+   * One add is one step of Edit › Undo: the slices of one drop or menu
+   * choice share a `transaction` and join one entry (#499).
    */
-  addTracksToPlaylist(playlist: string, tracks: string[], allowDuplicates?: boolean): Promise<number>;
+  addTracksToPlaylist(playlist: string, tracks: string[], allowDuplicates?: boolean, transaction?: string): Promise<{ generation: number; added: number }>;
   /** The ones of `tracks` the playlist already holds. */
   playlistDuplicates(playlist: string, tracks: string[]): Promise<string[]>;
   /** Reload Tag: the files' tags read again over the rows. */
@@ -1923,6 +2222,13 @@ export interface Edits {
   removeFromHistory(history: string, tracks: string[]): Promise<number>;
   /** Remove from Collection: the tracks leave the library and every playlist. The files stay. */
   removeFromCollection(tracks: string[]): Promise<number>;
+  /**
+   * Merge in the Duplicated File Manager: `representative` stays, `others`
+   * leave the collection and every playlist as one step of Edit › Undo. The
+   * music files stay on disk.
+   */
+  mergeDuplicates(representative: string, others: string[]): Promise<EditHistoryState>;
+  /** A new order, or Renumber Track Order: one step of Edit › Undo (#499). */
   reorderPlaylist(playlist: string, tracks: string[]): Promise<number>;
   /**
    * The edits below take every track they apply to — one from the list, or
@@ -1942,10 +2248,64 @@ export interface Edits {
    * and the panel's BPM box is locked anyway, so the refusal only guards
    * other callers.
    */
-  /** `writeKeyTag`: an edited key also goes into each track's file. */
-  setTrackField(tracks: readonly string[], field: TrackField, value: string, options?: { writeKeyTag?: boolean }): Promise<EditHistoryState>;
-  /** Sets the My Tags on a track to exactly these ids. */
-  setMyTags(track: string, tags: string[]): Promise<EditHistoryState>;
+  /**
+   * `writeKeyTag`: an edited key also goes into each track's file.
+   * `writeMetadataTags` (#1238): the edit also goes into each track's file's
+   * tags. The result's `tagWrite` says what happened to the files; a file that
+   * could not be written refuses the whole edit instead.
+   */
+  setTrackField(
+    tracks: readonly string[], field: TrackField, value: string,
+    options?: { writeKeyTag?: boolean; writeMetadataTags?: boolean },
+  ): Promise<EditHistoryState>;
+  /**
+   * Sets the My Tags on a track to exactly these ids. `comments` (Add "My
+   * Tag" to the "Comments" on, #605) rewrites its comment in the same step.
+   */
+  setMyTags(track: string, tags: string[], comments?: boolean): Promise<EditHistoryState>;
+  /**
+   * A tick in the My Tag panel: `tag` goes on every one of `tracks` (`on`)
+   * or comes off them, as one step of history. `comments` as for `setMyTags`,
+   * for every one of `tracks`.
+   */
+  putMyTag(tracks: readonly string[], tag: string, on: boolean, comments?: boolean): Promise<EditHistoryState>;
+  /**
+   * Add "My Tag" to the "Comments" turned on or off (#605): every track with
+   * a My Tag gets its tags written after its comment, or taken off, as one
+   * step of history.
+   */
+  writeMyTagComments(on: boolean): Promise<EditHistoryState>;
+  /**
+   * Adding My Tag: a new tag at the end of a category, named "My Comment"
+   * or the first "My Comment (n)" the category lacks. Refused once the
+   * category holds 50, where rekordbox greys its `+`.
+   */
+  createMyTag(category: string): Promise<{ id: string; name: string }>;
+  /**
+   * Drags a My Tag to `index` (from 0, among the destination's other tags;
+   * past the end is the end) of `category`, its own or another. Both
+   * categories are renumbered, memberships stay on the tag, and the move is
+   * one step of history. Refused for a category, a full category or one
+   * already holding a tag of that name.
+   */
+  moveMyTag(tag: string, category: string, index: number): Promise<EditHistoryState>;
+  /**
+   * Renames a My Tag or a category. Refused with "An item with the same
+   * name already exists!" when another under the same parent has it.
+   */
+  renameMyTag(id: string, name: string, comments?: readonly string[]): Promise<number>;
+  /**
+   * Deletes a My Tag and takes it off every track. Not undoable; categories
+   * are refused. `comments`, for both: the selected tracks whose comments
+   * Add "My Tag" to the "Comments" rewrites (#605).
+   */
+  deleteMyTag(id: string, comments?: readonly string[]): Promise<number>;
+  /**
+   * Renames track colour `id` (1 to 8); an empty name puts the stock one
+   * back. Not undoable, as a My Tag rename is not; announces
+   * `onLibraryChanged`.
+   */
+  setColorName(id: number, name: string): Promise<number>;
   /** Add Artwork: the image is filed in the share tree and the track points at it. */
   addArtwork(tracks: readonly string[], image: string): Promise<EditHistoryState>;
   /** Add Artwork on a playlist or folder, from the tree menu. */
@@ -1978,6 +2338,13 @@ export interface Edits {
   setCueColour(cue: string, colour: number | null): Promise<void>;
   /** Names a cue; an empty name leaves it unnamed. */
   setCueComment(cue: string, comment: string): Promise<void>;
+  /**
+   * Sets a memory loop as its track's Active Loop (`djmdCue.Kind` 4), the
+   * loop a CDJ engages by itself, or clears it; setting one clears the
+   * track's previous Active Loop. rekordbox's MEMORY row loop button.
+   */
+  setActiveLoop(cue: string, on: boolean): Promise<void>;
+  clearDuplicateHotCue(track: string, letter: string, expected: string[]): Promise<void>;
   deleteCue(cue: string): Promise<void>;
   /**
    * Convert Memory Cues to Hot Cues: each memory cue, by position, into the
@@ -1996,8 +2363,8 @@ export interface Edits {
    * Every one resolves to the grid's state afterwards.
    */
   gridEdit(track: string, edit: GridEdit, options?: GridEditOptions): Promise<GridState>;
-  gridUndo(track: string, deck?: DeckId): Promise<GridState>;
-  gridRedo(track: string, deck?: DeckId): Promise<GridState>;
+  gridUndo(track: string, deck?: DeckId, deviceSource?: DeviceTrackSource): Promise<GridState>;
+  gridRedo(track: string, deck?: DeckId, deviceSource?: DeviceTrackSource): Promise<GridState>;
   /** Locks or unlocks the grid against editing. */
   gridLock(track: string, on: boolean): Promise<GridState>;
 }
@@ -2018,9 +2385,12 @@ export type GridEdit =
   | { kind: "stretch"; byMs: number; timeMs: number }
   | { kind: "tap"; bpm: number; anchorMs: number }
   /** Move the grid so the beat nearest `timeMs` lands on it. */
-  | { kind: "align"; timeMs: number };
+  | { kind: "align"; timeMs: number }
+  /** rekordbox's Set 1st Bar: the beat nearest `timeMs` starts bar 1, no beat moves. */
+  | { kind: "firstBar"; timeMs: number };
 
 export interface GridEditOptions {
+  deviceSource?: DeviceTrackSource;
   durationMs?: number;
   /** Apply from the beat nearest this time on; omitted, the whole grid. */
   fromMs?: number;
@@ -2043,6 +2413,13 @@ export interface GridState {
   undoLabel?: string | null;
   redoLabel?: string | null;
   locked: boolean;
+  /**
+   * Whether the GRID panel's lock can be set: false for a Devices tree
+   * track, whose grid is edited on the stick (#660). Absent means true.
+   */
+  lockable?: boolean;
+  /** Where bar 1 starts when Set 1st Bar moved it; absent or null otherwise. */
+  firstBarMs?: number | null;
 }
 
 /** One of the folders the Explorer starts from. */
@@ -2104,6 +2481,7 @@ export interface TrackDetails {
   bitDepth: number;
   /** `YYYY-MM-DD`. */
   dateCreated: string;
+  dateCreatedLabel?: string;
   releaseDate: string;
   /** The audio file's absolute path. */
   path: string;
@@ -2112,6 +2490,15 @@ export interface TrackDetails {
   hasArtwork: boolean;
   /** The ids of the My Tags on the track. */
   myTags: string[];
+}
+
+export interface RelatedPlaylist {
+  id: string;
+  name: string;
+  /** Parent playlist/folder names, joined by " / "; empty at the root. */
+  path: string;
+  /** Absent for a playlist; "history" for a history session. */
+  kind?: "history";
 }
 
 /**
@@ -2137,7 +2524,7 @@ export interface TrackLookups {
   keys: string[];
   genres: string[];
   /** The library's My Tags by category, with the ids the toggles set. */
-  myTagCategories: { name: string; tags: { id: string; name: string }[] }[];
+  myTagCategories: { id: string; name: string; tags: { id: string; name: string }[] }[];
 }
 
 /** The fields the backend will write. Everything else on the Info tab is shown read-only. */
@@ -2163,13 +2550,27 @@ export interface BpmFilter {
 
 /**
  * The track filter bar's picks: one entry per ticked column, combined with
- * AND. Keys and colours travel by name, which is what the bar shows.
+ * AND. Keys travel by name, which is what the bar shows; colours by
+ * `ColorID` (1 to 8), since the library can rename them.
  */
 export interface TrackFilter {
   bpm?: BpmFilter;
   keys?: string[];
   ratings?: number[];
-  colors?: string[];
+  colors?: number[];
+  /** One entry per ticked My Tag column with tags picked. */
+  tags?: TagPick[];
+}
+
+/**
+ * A My Tag column's picks. `category` is the column's position in
+ * `FilterValues.tags`; `tags` are names within it. `any` is OR (a track
+ * carrying any picked tag); otherwise AND (all of them).
+ */
+export interface TagPick {
+  category: number;
+  any: boolean;
+  tags: string[];
 }
 
 /** A value the bar can offer, with how many tracks of the list carry it. */
@@ -2178,7 +2579,7 @@ export interface Counted<T> {
   count: number;
 }
 
-/** A My Tag category and the tags under it, by name. Drawn, not filtered on. */
+/** A My Tag category and the tags under it, by name. */
 export interface TagCategory {
   name: string;
   tags: string[];
@@ -2190,6 +2591,127 @@ export interface FilterValues {
   /** Keys present, in Camelot order. */
   keys: Counted<string>[];
   tags: TagCategory[];
+}
+
+export interface DeviceCatalogBackup {
+  id: string;
+  createdUnixSeconds: number;
+}
+
+export interface LocalDeviceBackups {
+  onEject: boolean;
+  backups: { id: string; deviceName: string; createdUnixSeconds: number; currentDevice: boolean }[];
+}
+
+export interface DeviceDuplicatePreview {
+  revision: string;
+  canRemove: boolean;
+  groups: { name: string; parent: string[]; playlists: { id: number; position: number }[]; tracks: string[] }[];
+}
+
+export interface CatalogInspection {
+  state: "empty" | "beforeSyncCore" | "inSync" | "pendingDifferences" | "unreadable" | "busy";
+  files: { name: string; bytes: number; coordination: boolean }[];
+  oneLibrary: SqliteCatalog | null;
+  syncCore: SqliteCatalog | null;
+  differences: CatalogDifference[];
+  proposedRenames: PlaylistRename[];
+  publicationPending?: boolean;
+  trackChanges?: CatalogTrackChanges;
+  playlistChanges?: CatalogChanges & { conflicts?: CatalogPlaylistConflict[] };
+  migrationConflicts?: MigrationConflict[];
+  migrationRevision?: string;
+}
+
+export interface CatalogChanges {
+  deviceLibraryOnly: CatalogChangeCounts;
+  oneLibraryOnly: CatalogChangeCounts;
+  matching: CatalogChangeCounts;
+  compatibleEdits?: number;
+  divergent: number;
+  deleteVersusEdit: number;
+  ambiguous: number;
+}
+
+interface CatalogChangeCounts {
+  additions: number;
+  deletions: number;
+  edits: number;
+}
+
+/** The listed rows can be fewer than the counts on a large device. */
+export interface CatalogTrackChanges extends CatalogChanges {
+  conflicts?: CatalogTrackConflict[];
+  /** Each ambiguous recording's path spellings. */
+  ambiguousPaths?: string[][];
+}
+
+export interface CatalogTrackConflict {
+  reason: "differentEdits" | "deleteVersusEdit";
+  title: string;
+  path: string;
+  fields: CatalogTrackFieldConflict[];
+}
+
+export type CatalogTrackField = "artist" | "album" | "genre" | "label" | "key" | "title" | "analysis" | "bpm" | "rating" | "color" | "comment";
+
+/** A value is null in a catalog that does not have the track. */
+export interface CatalogTrackFieldConflict {
+  field: CatalogTrackField;
+  baseline: string | number | null;
+  deviceLibrary: string | number | null;
+  oneLibrary: string | number | null;
+}
+
+export interface CatalogPlaylistConflict {
+  id: number;
+  reason: "differentEdits" | "deleteVersusEdit";
+  baseline: CatalogPlaylistVersion;
+  deviceLibrary: CatalogPlaylistVersion | null;
+  oneLibrary: CatalogPlaylistVersion | null;
+}
+
+interface CatalogPlaylistVersion {
+  name: string;
+  parent: string[];
+  folder: boolean;
+  position: number;
+  tracks: { title: string; path: string }[];
+}
+
+export interface MigrationChoice {
+  catalog: "deviceLibrary" | "oneLibrary";
+  id: number;
+}
+
+export interface MigrationConflict {
+  name: string;
+  parent: string[];
+  versions: (MigrationChoice & {
+    keepAllName: string;
+    tracks: { id: number; title: string | null; path: string | null }[];
+  })[];
+}
+
+export type CatalogDifference = "missingPlayerCatalog" | "playerTracks" | "playerPlaylists" | "playerHistory" | "playerMyTagOwner"
+  | "syncCoreTracks" | "syncCorePlaylists" | "syncCoreHistory" | "syncCoreCues" | "syncCoreHotCueBanks" | "syncCoreMyTags" | "syncCoreRecommendations" | "syncCoreArtwork" | "syncCoreSettings";
+
+export interface PlaylistRename {
+  id: number;
+  syncCoreName: string;
+  deviceLibraryName: string;
+  oneLibraryName: string;
+  proposedName: string;
+  decision: "deviceLibrary" | "oneLibrary" | "both" | "oneLibraryConflict";
+}
+
+export interface SqliteCatalog {
+  dbVersion: string | null;
+  appName: string | null;
+  appVersion: string | null;
+  recognized73: boolean;
+  tracks: number | null;
+  playlists: number | null;
 }
 
 /** One browse category or sort option on a stick: a row of `category` or `sort`. */
@@ -2259,6 +2781,7 @@ export interface DeviceSettings {
   keyDisplay: KeyDisplay;
   /** The library rows were read; when false they are the reference rows and are not written. */
   hasLibrarySettings: boolean;
+  hasMenuSettings: boolean;
   deviceName: string;
   /** Background Color : OneLibrary — `property.backGroundColorType`, 0 Default, 1 Pink … 8 Purple. */
   backgroundColorType: number;
@@ -2270,3 +2793,8 @@ export interface DeviceSettings {
   subColumn: number | null;
   colors: ColorName[];
 }
+
+/** Explicit USB or app-owned Preferences jog image action. */
+export type JogImageMode = "artwork" | "custom";
+export type JogImageAction = "read" | "import" | "copy" | "delete" | JogImageMode;
+export interface JogImageState { mode: JogImageMode | null; image: string | null; imagePresent?: boolean; imageError?: string | null; }

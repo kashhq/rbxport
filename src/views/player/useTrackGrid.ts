@@ -8,25 +8,27 @@
  * state (tempo, undo, redo, lock) rides along, from the same events, so the
  * beats the waveform draws and the BPM the field prints never disagree.
  *
- * A track without a grid — not analysed, or its file gone — has an empty
- * grid and no state, and the panel greys itself.
+ * A collection track can still report its analysis lock without a beat grid.
  */
 import { useEffect, useState } from "react";
 
 import type { GridState, RowDto } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
+import { gridSourceKey } from "@/lib/gridEdit";
+import { isCollectionTrack } from "@/lib/locateLoaded";
 import { NO_BEATS, parseBeatGrid, type BeatGrid } from "@/lib/player";
 
 export interface TrackGrid {
   grid: BeatGrid;
-  /** The panel's view of the grid, or `null` while there is none. */
+  /** The panel's grid and lock state, or `null` while unavailable. */
   state: GridState | null;
   /** Replaces the state from a command's own answer, ahead of the refetch. */
   setState: (state: GridState) => void;
   /**
    * The track `grid` was read for. After a switch the previous track's grid
    * stays until the new one arrives, so a reader that must not act on the
-   * wrong track's beats checks this first.
+   * wrong track's beats checks this first. If the same audio is loaded from
+   * a different device row, neither the previous grid nor its ID is exposed.
    */
   gridTrackId: string | null;
 }
@@ -35,12 +37,15 @@ export function useTrackGrid(track: RowDto | null): TrackGrid {
   const [grid, setGrid] = useState<BeatGrid>(NO_BEATS);
   const [state, setState] = useState<GridState | null>(null);
   const [gridTrackId, setGridTrackId] = useState<string | null>(null);
+  const sourceKey = gridSourceKey(track?.id, track?.deviceSource);
+  const [readSource, setReadSource] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!track || !track.analysed) {
+    if (!track || (!track.analysed && (track.deviceSource || !isCollectionTrack(track.id)))) {
       setGrid(NO_BEATS);
       setState(null);
       setGridTrackId(track?.id ?? null);
+      setReadSource(sourceKey);
       return;
     }
     const id = track.id;
@@ -54,16 +59,15 @@ export function useTrackGrid(track: RowDto | null): TrackGrid {
       const current = ++request;
       const backend = await getBackend();
       const [bytes, found] = await Promise.all([
-        backend.trackBeats(id),
-        // A track with no grid answers `notFound`; that is a state, not
-        // an error the deck has to show.
-        backend.gridState(id).catch(() => null),
+        backend.trackBeats(id, track.deviceSource).catch(() => new Uint8Array()),
+        backend.gridState(id, track.deviceSource).catch(() => null),
       ]);
       // The track may have changed while this was in flight.
       if (!live || current !== request) return;
       setGrid(parseBeatGrid(bytes));
       setState(found);
       setGridTrackId(id);
+      setReadSource(sourceKey);
     };
 
     void (async () => {
@@ -89,7 +93,16 @@ export function useTrackGrid(track: RowDto | null): TrackGrid {
       stopAnalysis?.();
       stopLibrary?.();
     };
-  }, [track]);
+  }, [track, sourceKey]);
 
-  return { grid, state, setState, gridTrackId };
+  const currentSource = readSource === sourceKey;
+  // Two rows can load the same audio while referring to different grids.
+  // The old grid's track ID would be indistinguishable from the new one's.
+  const sameAudioOtherSource = !currentSource && gridTrackId === track?.id;
+  return {
+    grid: sameAudioOtherSource ? NO_BEATS : grid,
+    state: currentSource ? state : null,
+    setState,
+    gridTrackId: sameAudioOtherSource ? null : gridTrackId,
+  };
 }

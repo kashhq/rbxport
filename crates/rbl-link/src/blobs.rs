@@ -1,9 +1,9 @@
 //! The per-track blobs a player asks a database server for, built from the
 //! analysis files and the cue table in the layouts rekordbox 7.2.11 sends
 //! (measured against a CDJ-3000 where captured fixtures are available).
-//! The VBR compatibility placeholder is retained behavior, not a vendor oracle.
+//! Missing VBR analysis retains the existing zero-filled compatibility reply.
 
-use rbl_anlz::cues::export_colour;
+use rbl_anlz::cues::{export_colour, HotCueColourType};
 use rbl_anlz::{Anlz, Beat, Section};
 use rbl_index::Cue;
 
@@ -101,6 +101,8 @@ pub struct ExtendedCue {
     pub comment: String,
     /// `djmdCue.ColorTableIndex`; 0 for none.
     pub colour: u8,
+    /// A memory cue's `djmdCue.Color`, 0 (Pink) to 7 (Purple), or `None`.
+    pub memory_colour: Option<u8>,
 }
 
 impl From<&Cue> for ExtendedCue {
@@ -116,6 +118,7 @@ impl From<&Cue> for ExtendedCue {
             },
             comment: String::new(),
             colour: cue.colour,
+            memory_colour: if hot_slot == 0 { cue.memory_colour } else { None },
         }
     }
 }
@@ -124,14 +127,15 @@ impl From<&Cue> for ExtendedCue {
 /// cues in the order given (rekordbox sends them in table order, not by
 /// position, and chains each to its neighbours in that order). Returns the
 /// blob and the entry count, which the reply repeats as its last argument.
-pub fn extended_cues_blob(cues: &[ExtendedCue]) -> (Vec<u8>, u32) {
+/// Uncoloured hot cues take `colours`' RGB.
+pub fn extended_cues_blob(cues: &[ExtendedCue], colours: HotCueColourType) -> (Vec<u8>, u32) {
     let mut hot: Vec<&ExtendedCue> = cues.iter().filter(|c| c.hot_slot != 0).collect();
     hot.sort_by_key(|c| c.hot_slot);
     let memory: Vec<&ExtendedCue> = cues.iter().filter(|c| c.hot_slot == 0).collect();
 
     let mut out = Vec::with_capacity((hot.len() + memory.len()) * 0x90);
     for cue in &hot {
-        out.extend_from_slice(&extended_cue_entry(cue, None, None));
+        out.extend_from_slice(&extended_cue_entry(cue, None, None, colours));
     }
     let count = memory.len();
     for (index, cue) in memory.iter().enumerate() {
@@ -139,7 +143,7 @@ pub fn extended_cues_blob(cues: &[ExtendedCue]) -> (Vec<u8>, u32) {
             .checked_sub(1)
             .map(|i| u16::try_from(i).unwrap_or(u16::MAX));
         let next = (index + 1 < count).then(|| u16::try_from(index + 1).unwrap_or(u16::MAX));
-        out.extend_from_slice(&extended_cue_entry(cue, previous, next));
+        out.extend_from_slice(&extended_cue_entry(cue, previous, next, colours));
     }
     (
         out,
@@ -150,15 +154,39 @@ pub fn extended_cues_blob(cues: &[ExtendedCue]) -> (Vec<u8>, u32) {
 /// [OBS] V6 `GetVbrInf` returns 400 32-bit words and a trailing scalar.
 const VBR_BLOB_LEN: usize = 1604;
 
-/// The existing zero-filled `2504` / `4502` compatibility placeholder.
-///
-/// [OBS] This request carries VBR analysis, separately from cue reads.
-/// [ASSUME] Retain the existing bytes until the unavailable-data/client
-/// contract is established. These zeros do not establish that a track is
-/// CBR or lacks VBR data. [UNKNOWN] Track-specific contents, unavailable reply
-/// delivery and load/seek effects remain issue 13's evidence tasks.
+/// The existing zero-filled `2504` / `4502` reply for unavailable analysis.
 pub fn vbr_compatibility_blob() -> Vec<u8> {
     vec![0_u8; VBR_BLOB_LEN]
+}
+
+/// [OBS] rekordbox's DAT reader follows the path and VBR section with the
+/// grid, two waveform headers and two cue headers. The `4502` reply uses
+/// little-endian words for both the table and the trailing sample count.
+pub(crate) fn vbr_blob(dat: &Anlz) -> Option<Vec<u8>> {
+    let [path, vbr, grid, wave_a, wave_b, cue_a, cue_b, ..] = dat.sections.as_slice() else {
+        return None;
+    };
+    if path.tag.0 != *b"PPTH" || vbr.tag.0 != *b"PVBR" || vbr.len_header() != 16
+        || grid.tag.0 != *b"PQTZ" || grid.len_header() < 24
+        || [wave_a, wave_b].iter().any(|wave| {
+            !matches!(&wave.tag.0, b"PWAV" | b"PWV2") || wave.len_header() < 20
+        })
+        || [cue_a, cue_b].iter().any(|cue| cue.tag.0 != *b"PCOB" || cue.len_header() < 24)
+    {
+        return None;
+    }
+
+    let offset = match vbr.payload.len() {
+        VBR_BLOB_LEN => 0,
+        4 => VBR_BLOB_LEN - 4, // The compact section carries only the sample count.
+        _ => return None,
+    };
+    let mut reply = vbr_compatibility_blob();
+    for (output, recorded) in reply[offset..].chunks_exact_mut(4).zip(vbr.payload.chunks_exact(4)) {
+        output.copy_from_slice(recorded);
+        output.reverse();
+    }
+    Some(reply)
 }
 
 /// The last code in the device palette (65 entries).
@@ -172,9 +200,17 @@ const LAST_COLOUR_CODE: u8 = 64;
 /// after its comment, from the same palette as the USB export. [OBS] The
 /// capture's hot cues carry `15 00 ff 00` here, code 21 and palette entry
 /// 21's RGB, and its memory cues zeros; its source colours were not kept.
-/// [ASSUME] A hot cue without a colour gets code 0 and its slot's default
-/// RGB, as on USB, and so does a code past the palette.
-fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16>) -> Vec<u8> {
+/// [OBS static, rekordbox 7.3.0 arm64] `PSvDBMain::GetUsbCueExtSharedContent`
+/// @`0x101931bb4` writes the cue's own `ColorTableIndex` as the code, 0 for
+/// none, then the RGB `ReceiveGetHotCueEvent` gives for the HOT CUE color in
+/// use ([`HotCueColourType::link_default_index`]). Default-colour LINK
+/// packets remain uncaptured. [ASSUME] A code past the palette is sent as 0.
+fn extended_cue_entry(
+    cue: &ExtendedCue,
+    previous: Option<u16>,
+    next: Option<u16>,
+    colours: HotCueColourType,
+) -> Vec<u8> {
     let comment: Vec<u8> = if cue.comment.is_empty() {
         Vec::new()
     } else {
@@ -201,6 +237,12 @@ fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16
     e[0x20..0x22].copy_from_slice(&link(previous));
     e[0x22..0x24].copy_from_slice(&link(next));
     e[0x34] = EXTENDED_CUE_UNKNOWN;
+    // A memory cue's colour row, one up from its `Color`, 0 for none; a hot
+    // cue's colour comes after the comment. [OBS static, rekordbox 7.2.19
+    // arm64] `PSvDBMain::GetUsbCueExtSharedContent` @0x1018c9c98 writes
+    // `Color + 1` here for a Color below 8 and 0 otherwise (#617), and
+    // `parse_extended_cue` reads a player's back from the same byte.
+    e[0x3a] = cue.memory_colour.map_or(0, |c| rbl_anlz::cues::memory_colour_row(i64::from(c)));
     e[0x48..0x4a].copy_from_slice(
         &u16::try_from(comment.len())
             .unwrap_or(u16::MAX)
@@ -219,9 +261,31 @@ fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16
             cue.colour
         };
         e[at] = code;
-        e[at + 1..at + 4].copy_from_slice(&export_colour(code, u32::from(cue.hot_slot)));
+        let slot = u32::from(cue.hot_slot);
+        let index = if code == 0 { colours.link_default_index(slot, is_loop).unwrap_or(0) } else { code };
+        e[at + 1..at + 4].copy_from_slice(&export_colour(index, slot));
     }
     e
+}
+
+/// The colour overview readers start the columns immediately after the
+/// fixed header and require a nonzero count of complete columns.
+pub(crate) fn complete_colour_preview(section: &Section) -> bool {
+    let (stride, header_size) = match &section.tag.0 {
+        b"PWV4" => (6, 12),
+        b"PWV6" => (3, 8),
+        _ => return false,
+    };
+    if section.header.len() != header_size || section.waveform_stride() != Some(stride) {
+        return false;
+    }
+    let Ok(count) = section.header[4..8].try_into().map(u32::from_be_bytes) else {
+        return false;
+    };
+    usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(stride as usize))
+        .is_some_and(|required| required != 0 && required <= section.payload.len())
 }
 
 /// The sections a track's blobs are built from, read once per file.
@@ -240,6 +304,9 @@ impl Analysis<'_> {
     pub fn waveform_preview(&self) -> Option<Vec<u8>> {
         let dat = self.dat?;
         let (_, pwav) = dat.waveform(b"PWAV")?;
+        if pwav.is_empty() {
+            return None;
+        }
         let pwv2 = dat.waveform(b"PWV2").map_or(&[][..], |(_, bytes)| bytes);
         Some(waveform_preview_blob(pwav, pwv2))
     }
@@ -257,6 +324,12 @@ impl Analysis<'_> {
             b"DAT" => self.dat?,
             _ => return None,
         };
-        Some(tag_blob(file.section(fourcc)?))
+        let section = file.section(fourcc)?;
+        if matches!((fourcc, extension), (b"PWV4", b"EXT") | (b"PWV6", b"2EX"))
+            && !complete_colour_preview(section)
+        {
+            return None;
+        }
+        Some(tag_blob(section))
     }
 }

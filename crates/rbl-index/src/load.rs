@@ -31,7 +31,7 @@ fn text(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>>
     })
 }
 
-fn text_or_default(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+pub(crate) fn text_or_default(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
     Ok(text(row, idx)?.unwrap_or_default())
 }
 
@@ -151,23 +151,18 @@ pub fn content_version(db: &Db) -> rusqlite::Result<u64> {
     let conn = db.connection();
     let mut mixed: u64 = 0;
     for table in ["djmdContent", "djmdPlaylist", "djmdSongPlaylist"] {
-        let (usn, rows): (i64, i64) = conn.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(rb_local_usn), 0), COUNT(*) FROM {table}
-                 WHERE rb_local_deleted = 0"
-            ),
+        // Read past a non-numeric value rekordbox's column can hold (#1369).
+        let usn = rbl_db::usn::highest_usn(conn, table, "rb_local_deleted = 0")?;
+        let rows: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE rb_local_deleted = 0"),
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
         // Order matters, so a row moving between tables cannot cancel out.
         mixed = mix(mixed, usn, rows);
     }
-    let (usn, last_row): (i64, i64) = conn.query_row(
-        "SELECT (SELECT COALESCE(MAX(rb_local_usn), 0) FROM djmdCue),
-                (SELECT COALESCE(MAX(rowid), 0) FROM djmdCue)",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let usn = rbl_db::usn::highest_usn(conn, "djmdCue", "1")?;
+    let last_row: i64 = conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM djmdCue", [], |r| r.get(0))?;
     Ok(mix(mixed, usn, last_row))
 }
 
@@ -178,8 +173,35 @@ fn mix(acc: u64, a: i64, b: i64) -> u64 {
         .wrapping_add(b.unsigned_abs())
 }
 
+fn push_file_path(lib: &mut Library, row_index: Row, r: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+    let track_paths = &lib.track_paths;
+    // A cloud-library track's path names rekordbox's Dropbox folder (or,
+    // on the machine that uploaded it, its local copy), and a drive
+    // library's paths name the drive as it was mounted when the library
+    // was made; all resolved here once, as rekordbox resolves them, so
+    // every reader sees the file rekordbox would open. A cloud-shared
+    // track's resolution also depends on which of its copies exist, so
+    // its path columns are kept for `Library::recheck_cloud_paths`.
+    let stored = stored_path(r)?;
+    lib.folder_path.push(&track_paths.resolve(&stored));
+    if stored.content_link & rbl_db::track_path::CLOUD_SHARED != 0 {
+        // [OBS 7.2.11 macOS arm64] set_cloud_track_cache @0x1008c8a64
+        // checks the local device against ExtInfo.ClsInfo.Download in
+        // on-demand mode. Keep the result even if the mode later changes.
+        if !track_paths.is_own_device(&stored)
+            && track_paths.downloaded_here(text_or_default(r, 36)?.as_bytes())
+        {
+            lib.downloaded_here.push(row_index);
+        }
+        lib.cloud_paths.push((row_index, stored));
+    } else if !stored.device_id.is_empty() && !track_paths.is_own_device(&stored) {
+        lib.other_device.push(row_index);
+    }
+    Ok(())
+}
+
 /// The path columns of a `load` row: `FolderPath`, then the four selected
-/// last.
+/// just before `ExtInfo`.
 fn stored_path(r: &rusqlite::Row<'_>) -> rusqlite::Result<rbl_db::StoredPath> {
     Ok(rbl_db::StoredPath {
         folder_path: text_or_default(r, 11)?,
@@ -188,6 +210,27 @@ fn stored_path(r: &rusqlite::Row<'_>) -> rusqlite::Result<rbl_db::StoredPath> {
         service_id: num(r, 34)?,
         device_id: text_or_default(r, 35)?,
     })
+}
+
+fn compact_track_strings(lib: &mut Library) {
+    // The per-row size estimates above can leave megabytes unused, especially
+    // when an arena just crossed its initial capacity and doubled.
+    for column in [
+        &mut lib.title,
+        &mut lib.title_folded,
+        &mut lib.comment,
+        &mut lib.folder_path,
+        &mut lib.file_name,
+        &mut lib.analysis_path,
+        &mut lib.artwork_path,
+        &mut lib.date_added,
+        &mut lib.release_date,
+        &mut lib.date_created,
+        &mut lib.lyricist,
+        &mut lib.message,
+    ] {
+        column.compact();
+    }
 }
 
 /// Builds the index from an open (read-only is fine) library.
@@ -204,8 +247,7 @@ pub fn load_with_cue_reader(
 ) -> rusqlite::Result<(Library, LoadStats)> {
     let conn = db.connection();
     let t0 = Instant::now();
-    let mut lib = Library::default();
-    let track_paths = db.track_paths();
+    let mut lib = Library { track_paths: db.track_paths(), ..Library::default() };
     let mut stats = LoadStats::default();
 
     let artists = load_lookup(
@@ -246,7 +288,7 @@ pub fn load_with_cue_reader(
                 ImagePath, BitRate, SampleRate, FileSize, ReleaseYear,
                 TrackNo, DiscNo, FileType, BitDepth, Lyricist, DateCreated,
                 DeliveryControl, DeliveryComment,
-                OrgFolderPath, ContentLink, ServiceID, DeviceID
+                OrgFolderPath, ContentLink, ServiceID, DeviceID, ExtInfo
          FROM djmdContent
          WHERE rb_local_deleted = 0",
     )?;
@@ -297,18 +339,7 @@ pub fn load_with_cue_reader(
         lib.rating.push(clamp_u8(num(r, 9)?, 5));
         lib.color.push(clamp_u8(num(r, 10)?, u8::MAX));
 
-        // A cloud-library track's path names rekordbox's Dropbox folder (or,
-        // on the machine that uploaded it, its local copy), and a drive
-        // library's paths name the drive as it was mounted when the library
-        // was made; all resolved here once, as rekordbox resolves them, so
-        // every reader sees the file rekordbox would open. A cloud-shared
-        // track's resolution also depends on which of its copies exist, so
-        // its path columns are kept for `Library::recheck_cloud_paths`.
-        let stored = stored_path(r)?;
-        lib.folder_path.push(&track_paths.resolve(&stored));
-        if stored.content_link & rbl_db::track_path::CLOUD_SHARED != 0 {
-            lib.cloud_paths.push((row_index, stored));
-        }
+        push_file_path(&mut lib, row_index, r)?;
         lib.file_name.push(&text_or_default(r, 12)?);
         lib.analysis_path.push(&text_or_default(r, 13)?);
         lib.artwork_path.push(&text_or_default(r, 19)?);
@@ -317,8 +348,9 @@ pub fn load_with_cue_reader(
         lib.release_date.push(&text_or_default(r, 16)?);
         lib.comment.push(&text_or_default(r, 17)?);
         // `Analysed` is a bitfield whose values are not yet all understood
-        // (105/104/16/17/1 observed); non-zero means rekordbox analysed it.
-        lib.analysed.push(u8::from(num(r, 18)? != 0));
+        // (105/104/16/17/1 observed); non-zero means rekordbox analysed it,
+        // and bit 0x80 is the Analysis Lock.
+        lib.analysed.push(crate::analysed_byte(num(r, 18)?));
         lib.bitrate.push(clamp_u32(num(r, 20)?));
         lib.sample_rate.push(clamp_u32(num(r, 21)?));
         lib.file_size.push(u64::try_from(num(r, 22)?).unwrap_or(0));
@@ -342,6 +374,7 @@ pub fn load_with_cue_reader(
         content_row.insert(numeric_id, row_index);
         lib.ids.push(numeric_id);
     }
+    compact_track_strings(&mut lib);
     lib.count = lib.ids.len();
     stats.tracks = lib.count;
     std::thread::scope(|scope| -> rusqlite::Result<()> {
@@ -362,6 +395,7 @@ pub fn load_with_cue_reader(
         load_histories(conn, &mut lib, &content_row, &mut stats)?;
         lib.set_tag_list(read_tag_list(conn, &content_row)?);
         lib.set_my_tags(read_my_tags(conn)?);
+        lib.set_color_names(color_names(conn)?);
         lib.set_track_my_tags(read_track_my_tags(conn, &content_row)?);
         load_search_extra(conn, &mut lib)?;
         if let Some(job) = cue_job {
@@ -434,7 +468,7 @@ fn read_cues(
     // A plain cue scan also decrypts cues for hundreds of thousands of deleted
     // tracks. CROSS JOIN keeps SQLite from reversing this join order.
     let mut stmt = conn.prepare(
-        "SELECT q.ContentID, q.ID, q.Kind, q.InMsec, q.OutMsec, q.ColorTableIndex
+        "SELECT q.ContentID, q.ID, q.Kind, q.InMsec, q.OutMsec, q.ColorTableIndex, COALESCE(q.Color, -1)
          FROM djmdContent c CROSS JOIN djmdCue q ON q.ContentID = c.ID
          WHERE c.rb_local_deleted = 0 AND q.rb_local_deleted = 0",
     )?;
@@ -457,7 +491,7 @@ fn read_cues(
 }
 
 /// The columns a cue is read from, after whatever names its track.
-const CUE_COLUMNS: &str = "ID, Kind, InMsec, OutMsec, ColorTableIndex";
+const CUE_COLUMNS: &str = "ID, Kind, InMsec, OutMsec, ColorTableIndex, COALESCE(Color, -1)";
 
 /// One cue from a row whose [`CUE_COLUMNS`] start at `first`.
 fn read_cue(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Cue> {
@@ -473,13 +507,20 @@ fn read_cue(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Cue> {
     let out_ms = u32::try_from(num(r, first + 3)?.max(0)).unwrap_or(0);
     // NULL and 0 both mean "no colour chosen"; the writer stores 0 too.
     let colour = u8::try_from(num(r, first + 4)?).unwrap_or(0);
-    Ok(Cue {
+    // A memory cue's eight-colour `Color`; anything outside 0-7 is none.
+    let memory_colour = u8::try_from(num(r, first + 5)?).ok().filter(|value| *value <= 7);
+    let mut cue = Cue {
         id,
         position_ms,
         out_ms,
         kind,
         colour,
-    })
+        memory_colour: None,
+    };
+    if cue.is_memory() {
+        cue.memory_colour = memory_colour;
+    }
+    Ok(cue)
 }
 
 /// Re-reads one track's cues after an edit, leaving everything else in place.
@@ -584,7 +625,7 @@ pub fn reload_histories(db: &Db, library: &Library) -> rusqlite::Result<Playlist
 /// paths, and all unaffected sort/search indexes stay in place.
 pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqlite::Result<()> {
     let mut statement = db.connection().prepare_cached(
-        "SELECT Rating, ColorID, DJPlayCount, Commnt FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+        "SELECT Rating, ColorID, DJPlayCount, Commnt, Analysed FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
     )?;
     let mut updates = Vec::with_capacity(ids.len());
     for id in ids {
@@ -597,6 +638,7 @@ pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqli
                 clamp_u8(num(r, 1)?, u8::MAX),
                 clamp_u16(num(r, 2)?),
                 text_or_default(r, 3)?,
+                crate::analysed_byte(num(r, 4)?),
             ))
         })?;
         updates.push((row, fields));
@@ -605,7 +647,8 @@ pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqli
     let mut color_changed = false;
     let mut play_count_changed = false;
     let mut comments = HashMap::new();
-    for (row, (rating, color, plays, comment)) in updates {
+    for (row, (rating, color, plays, comment, analysed)) in updates {
+        library.analysed[row] = analysed;
         rating_changed |= library.rating[row] != rating;
         color_changed |= library.color[row] != color;
         play_count_changed |= library.play_count[row] != plays;
@@ -655,6 +698,33 @@ pub fn reload_playlists(db: &Db, library: &Library) -> rusqlite::Result<Playlist
     Ok(playlists)
 }
 
+/// The eight track colours' names, `djmdColor.Commnt` by `ID` 1 to 8. A
+/// row that is missing, deleted, NULL or empty reads as empty, which
+/// [`Library::color_name`] takes for the stock name. Eight rows: cheap enough
+/// to read on every open rather than keep in the startup snapshot, so a
+/// rename in rekordbox shows on the next start.
+pub fn read_color_names(db: &Db) -> rusqlite::Result<[String; 8]> {
+    color_names(db.connection())
+}
+
+fn color_names(conn: &Connection) -> rusqlite::Result<[String; 8]> {
+    let mut names: [String; 8] = Default::default();
+    if !has_table(conn, "djmdColor") {
+        return Ok(names);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT ID, Commnt FROM djmdColor WHERE rb_local_deleted = 0",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id = text_or_default(r, 0)?.trim().parse::<usize>().unwrap_or(0);
+        if let Some(slot) = id.checked_sub(1).and_then(|at| names.get_mut(at)) {
+            text_or_default(r, 1)?.clone_into(slot);
+        }
+    }
+    Ok(names)
+}
+
 /// Reads the My Tag categories and the tags under each, by name.
 ///
 /// `djmdMyTag` is one table holding both: a category is a row with
@@ -676,7 +746,7 @@ fn read_my_tags(conn: &Connection) -> rusqlite::Result<Vec<TagCategory>> {
     )?;
     let mut categories: Vec<TagCategory> = Vec::new();
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
-    let mut tags: Vec<(String, String)> = Vec::new();
+    let mut tags: Vec<(String, String, i32)> = Vec::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let Some(id) = text(r, 0)? else {
@@ -689,17 +759,20 @@ fn read_my_tags(conn: &Connection) -> rusqlite::Result<Vec<TagCategory>> {
             categories.push(TagCategory {
                 name,
                 tags: Vec::new(),
+                ids: Vec::new(),
             });
         } else {
-            tags.push((parent, name));
+            let key = crate::smart::my_tag_key(&id);
+            tags.push((parent, name, key));
         }
     }
     // Tags after every category is known: `Seq` numbers restart per parent, so
     // a tag can precede its category in the read order.
-    for (parent, name) in tags {
+    for (parent, name, key) in tags {
         if let Some(&at) = index_by_id.get(&parent) {
             if let Some(category) = categories.get_mut(at) {
                 category.tags.push(name);
+                category.ids.push(key);
             }
         }
     }
@@ -1015,6 +1088,40 @@ mod refresh_tests {
             .unwrap();
         let (deleted, _) = load(&db).unwrap();
         assert_eq!(deleted.cues.read().parts().0.len(), live_cues - 1);
+    }
+
+    /// A memory cue's colour is `djmdCue.Color`. The values are the ones
+    /// rekordbox 7.2.14 wrote on chris-win11's test library for memory cues
+    /// coloured Blue, Green and Pink and one left uncoloured (issue #533):
+    /// 6, 4, 0 and -1. NULL and 255 are none too, and a hot cue's `Color` is
+    /// not a memory colour. Both the full load and a one-track reload read it.
+    #[test]
+    fn a_memory_cue_reads_its_own_colour_and_a_hot_cue_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let location =
+            rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = Db::open(location, rbl_db::OpenMode::ReadWrite).unwrap();
+        let id = rbl_db::fixture::track_id(1);
+        db.connection().execute("DELETE FROM djmdCue WHERE ContentID = ?1", [&id]).unwrap();
+        for (cue, kind, at, colour) in [
+            ("901", 0, 25_804, Some(6)), ("902", 0, 60_023, Some(4)), ("903", 4, 93_773, Some(0)),
+            ("904", 0, 127_992, Some(-1)), ("905", 0, 130_000, None), ("906", 0, 140_000, Some(255)),
+            ("907", 1, 150_000, Some(3)),
+        ] {
+            db.connection().execute(
+                "INSERT INTO djmdCue (ID, ContentID, Kind, InMsec, Color, rb_local_deleted, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, '2026-10-17', '2026-10-17')",
+                rusqlite::params![cue, &id, kind, at, colour],
+            ).unwrap();
+        }
+        let (library, _) = load(&db).unwrap();
+        let row = library.row_of(&id).unwrap();
+        let colours = |library: &Library| -> Vec<Option<u8>> {
+            library.cues_of(row).iter().map(|cue| cue.memory_colour).collect()
+        };
+        let want = vec![Some(6), Some(4), Some(0), None, None, None, None];
+        assert_eq!(colours(&library), want);
+        reload_cues_of(&db, &library, &id).unwrap();
+        assert_eq!(colours(&library), want);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+import { NATIVE_COMMANDS } from "./nativeCommands";
+
 /**
  * The keyboard map, as a pure function.
  *
@@ -26,7 +28,9 @@ export type Action =
   // Enter loads the highlighted track onto Player 1 (deck A), wherever the
   // focus is in the browser — the keyboard counterpart of double-clicking it.
   | "loadPlayer1"
-  | "loadPlayer2" // FLX: LOAD 2 on the controller; no key binds it
+  // Shift+Enter is the same, but onto Player 2 (deck B) — only meaningful in
+  // two-player mode, where a second deck exists to load it onto.
+  | "loadPlayer2"
   // Track > Locate track loaded on deck (command + L): scrolls the list to
   // the track a deck holds and highlights it.
   | "locateLoaded"
@@ -36,8 +40,13 @@ export type Action =
   | "renumberTrackOrder"
   // The Track and Playlist menus' other items (#513), each the command its
   // context-menu entry runs: rekordbox's 400f, 4012, 4013, 4003, 400b, 400d,
-  // 4014, 400e, 500a-500c, 5004, 5005 and 5006. No preset binds them and the
-  // Keyboard pane does not list them yet.
+  // 4014, 400e, 500a-500c, 5004-5006 and 5009. The Export preset leaves
+  // them unbound; Performance presets retain their reference keys. Dynamic
+  // destinations are selected in their menus, without invented picker keys.
+  | "addToPlaylist"
+  | "exportTrack"
+  | "exportPlaylist"
+  | "importPlaylist"
   | "importToCollection"
   | "analysisLockOn"
   | "analysisLockOff"
@@ -52,6 +61,9 @@ export type Action =
   | "deletePlaylist"
   | "exportPlaylistTxt"
   | "exportPlaylistM3u8"
+  // Playlist > Sort Items: the selected folder's children put in name
+  // order. rekordbox's command 0x500d, which no preset binds either.
+  | "sortItems"
   // The deck. Every key below is rekordbox's own, transcribed from the Export
   // preset in `KeyMappings/rekordbox_0000000000030.mappings` — the key map the
   // mode we clone ships with, not a guess at what feels natural. The same
@@ -95,6 +107,18 @@ export type Action =
   | "beatLoop32"
   | "loopHalf"
   | "loopDouble"
+  // The transport and tempo commands the deck already has as controls (#412):
+  // the skip buttons (Player A only, which owns the list continuation),
+  // the head back to 0, and the GRID panel's Halve and Double.
+  | "nextTrack"
+  | "previousTrack"
+  | "returnToStart"
+  | "halveBpm"
+  | "doubleBpm"
+  // The waveform zoom cluster's three buttons, for every deck at once.
+  | "zoomIn"
+  | "zoomOut"
+  | "zoomReset"
   // The hot cue pads: the Export preset binds `1`, `2` and `3` to `Set Hot
   // Cue A` to `C` and `command + 1`-`3` to `Clear Hot Cue A` to `C`, and
   // nothing to D onwards. rekordbox's command table does carry `Set Hot Cue
@@ -117,11 +141,14 @@ export type Action =
   | "clearHotCueF"
   | "clearHotCueG"
   | "clearHotCueH"
-  // The tempo: F1 SYNC, F2 MASTER TEMPO, F3 resets the slider, F6 and F7
-  // step it, F9 changes the metronome's sound.
+  // The tempo: F1 SYNC, F2 MASTER TEMPO, F3 resets the slider, F4 and F5
+  // bend it while held (see `pitchBend.ts`), F6 and F7 step it, F9 changes
+  // the metronome's sound.
   | "sync"
   | "masterTempo"
   | "tempoReset"
+  | "pitchBendUp"
+  | "pitchBendDown"
   | "bpmUp"
   | "bpmDown"
   | "metronomeSound"
@@ -138,6 +165,8 @@ export type Action =
   | "shiftGridLeft"
   | "shiftGridRight"
   | "shiftGridToCenter"
+  // App-owned shortcut for the existing GRID button; no stock ID/default established.
+  | "markDownbeat"
   // The mixer's kill buttons, one per band and deck. rekordbox's Export preset
   // binds nothing to them [OBS: no EQ command in keymap.ts], so these rows are
   // this app's own and start unbound; the Keyboard pane assigns them.
@@ -210,7 +239,7 @@ export interface FixedJump {
  * None of the eight has been read from rekordbox itself.
  *
  * [UNKNOWN] what key, if any, rekordbox's Performance 1 and 2 presets give
- * any of these: this app's `PERFORMANCE_KEYMAP` lists them with none.
+ * any of these: this app's Performance preset table lists them with none.
  */
 const FIXED_JUMP_SIZES = [
   ["HalfBeat", "1/2 beat", 0.5],
@@ -289,9 +318,13 @@ function primary(chord: KeyChord, platform: Platform): boolean {
   return platform.mac ? chord.metaKey === true : chord.ctrlKey === true;
 }
 
+/** Native menu keys reclaimed by the existing Deck B Performance 1 commands. */
+export const PERFORMANCE_DECK_MENU_KEYS: readonly string[] = ["o", "7", "8", "9", "0"];
+
 /**
  * The native menu item a chord is the accelerator of, on a platform where
- * the webview eats it — or `null`.
+ * the webview eats it — or `null`. `released` is derived from the effective
+ * preset and saved action overrides, just like the native menu's keys.
  *
  * On macOS the menu's key equivalents are handled by the application before
  * the webview sees a keystroke, so nothing is needed and nothing is
@@ -302,31 +335,35 @@ function primary(chord: KeyChord, platform: Platform): boolean {
  * are produced here and handled exactly as a menu click is. Full screen is
  * left out: the shell does that one itself, on the native event.
  */
-export function menuAccelerator(chord: KeyChord, platform: Platform): string | null {
+export function menuAccelerator(chord: KeyChord, platform: Platform, released: readonly string[] = []): string | null {
   if (platform.mac || chord.ctrlKey !== true || chord.metaKey === true || chord.altKey === true) {
     return null;
   }
   if (chord.key.toLowerCase() === "z") return chord.shiftKey === true ? "redo" : "undo";
+  if (chord.key.toLowerCase() === "o" && chord.shiftKey === true) {
+    return released.includes("import-folder") ? null : "import-folder";
+  }
   if (chord.shiftKey === true) return null;
+  const available = (id: string) => released.includes(id) ? null : id;
   switch (chord.key.toLowerCase()) {
     case "y":
       return "redo";
     case ",":
-      return "settings";
+      return available("settings");
     case "o":
-      return "import";
+      return available("import");
     case "i":
-      return "info";
+      return available("info");
     case "b":
-      return "sub";
+      return available("sub");
     case "7":
-      return "layout-one";
+      return available("layout-one");
     case "8":
-      return "layout-two";
+      return available("layout-two");
     case "9":
-      return "layout-simple";
+      return available("layout-simple");
     case "0":
-      return "layout-browser";
+      return available("layout-browser");
     default:
       return null;
   }
@@ -433,7 +470,11 @@ export function actionFor(chord: KeyChord, platform: Platform, overrides: KeyOve
 export interface FocusTarget {
   tagName?: string;
   isContentEditable?: boolean;
+  closest?: (selector: string) => unknown;
 }
+
+/** Marks a control that keeps Space and Enter for its own activation (#832). */
+export const OWN_ACTIVATION = "data-own-activation";
 
 /**
  * Whether a key press should be ignored because the user is typing into a
@@ -482,6 +523,9 @@ export function dispatchBinding(
   const binding = matchBinding(chord, platform, overrides);
   if (binding?.action === undefined) return null;
   if (isTyping(target) && !WHILE_TYPING.has(binding.action)) return null;
+  // Space is Play/Pause and Enter loads a track, but on a focused control that
+  // marks itself (the zoom buttons) they press that control, not the deck.
+  if ((chord.key === " " || chord.key === "Enter") && target?.closest?.(`[${OWN_ACTIVATION}]`)) return null;
   return binding;
 }
 
@@ -497,7 +541,7 @@ export function dispatchBinding(
 export interface Binding {
   /** Stable, for the person's own key to be stored against. */
   id: string;
-  group: "Browse" | "Player A" | "Player B" | "General" | "Playlist" | "Menu";
+  group: "Track" | "Browse" | "Player A" | "Player B" | "General" | "Playlist" | "Menu";
   /** rekordbox's description of the command. */
   label: string;
   chord: KeyChord;
@@ -509,12 +553,11 @@ export interface Binding {
   /** The deck a Player row drives; a browse or menu row has none. */
   deck?: "a" | "b";
   /**
-   * rekordbox's command id for it in `keymap.ts`, when it is one of
-   * rekordbox's: the Keyboard pane draws that row live. A binding without
-   * one is this app's own, listed under `pane`.
+   * rekordbox's command id, used to look up its preset keys and draw the
+   * Keyboard row. A binding without one is this app's own.
    */
   command?: string;
-  /** Where the Keyboard pane files a binding that is this app's own. */
+  /** Where the Keyboard pane files a binding outside the Export tree. */
   pane?: "Browse" | "View" | "Track" | "File" | "General" | "Player A" | "Player B";
   /** A second chord for the same thing, not listed in the pane. */
   alias?: true;
@@ -565,6 +608,8 @@ const PLAYER_A: readonly Omit<Binding, "id" | "group" | "deck">[] = [
   { label: "SYNC", chord: { key: "F1" }, action: "sync", command: "304b" },
   { label: "Master Tempo", chord: { key: "F2" }, action: "masterTempo", command: "304d" },
   { label: "Tempo Reset", chord: { key: "F3" }, action: "tempoReset", command: "304e" },
+  { label: "Pitch Bend +", chord: { key: "F5" }, action: "pitchBendUp", command: "304f" },
+  { label: "Pitch Bend -", chord: { key: "F4" }, action: "pitchBendDown", command: "3050" },
   { label: "BPM +", chord: { key: "F7" }, action: "bpmUp", command: "3051" },
   { label: "BPM -", chord: { key: "F6" }, action: "bpmDown", command: "3052" },
   { label: "Adjust BPM/BeatGrid", chord: { key: "g", metaKey: true }, action: "adjustGrid", command: "303e" },
@@ -618,8 +663,17 @@ export const BINDINGS: readonly Binding[] = [
   { id: "toBottom.arrow", group: "Browse", label: "Cursor to Bottom", chord: { key: "ArrowDown", metaKey: true }, action: "toBottom", alias: true },
   { id: "analyseSelection", group: "Browse", label: "Analyze Track", chord: { key: "a", metaKey: true, shiftKey: true }, action: "analyseSelection", pane: "Browse" },
   { id: "loadPlayer1", group: "Browse", label: "Load on Player 1", chord: { key: "Enter" }, action: "loadPlayer1", pane: "Browse" },
-  { id: "loadPlayer1.shift", group: "Browse", label: "Load on Player 1", chord: { key: "Enter", shiftKey: true }, action: "loadPlayer1", alias: true },
+  { id: "loadPlayer2", group: "Browse", label: "Load on Player 2", chord: { key: "Enter", shiftKey: true }, action: "loadPlayer2", pane: "Browse" },
+  { id: "loadDeck1", group: "Browse", label: "Load track to Deck 1", chord: { key: "" }, action: "loadPlayer1", command: "b129", pane: "Browse" },
+  { id: "loadDeck2", group: "Browse", label: "Load track to Deck 2", chord: { key: "" }, action: "loadPlayer2", command: "b12a", pane: "Browse" },
+  { id: "loadLeftDeck", group: "Browse", label: "Load track to Left Deck", chord: { key: "" }, action: "loadPlayer1", command: "b12d", pane: "Browse" },
+  { id: "loadRightDeck", group: "Browse", label: "Load track to Right Deck", chord: { key: "" }, action: "loadPlayer2", command: "b12e", pane: "Browse" },
   { id: "locateLoaded", group: "Browse", label: "Locate track loaded on deck", chord: { key: "l", metaKey: true }, action: "locateLoaded", command: "b139" },
+  // App default: reveal the selected file; configurable under Track.
+  { id: "showInFinder", group: "Browse", label: "Show in Finder", chord: { key: "r", metaKey: true }, action: "showInFinder", command: "400d" },
+  // Native command rows have no default chord in the Export preset.
+  ...NATIVE_COMMANDS.map(([action, command, label, group]) => ({ id: action, action, command, label, group, chord: { key: "" } })),
+  { id: "sortItems", group: "Playlist", label: "Sort Items", chord: { key: "" }, action: "sortItems", command: "500d" },
   { id: "renumberTrackOrder", group: "Playlist", label: "Renumber Track Order", chord: { key: "" }, action: "renumberTrackOrder", command: "500e" },
   ...PLAYER_A.map((row): Binding => ({ ...row, id: row.action ?? row.label, group: "Player A", deck: "a" })),
   // The preset gives Player B no clears for its pads, no `Adjust
@@ -628,6 +682,13 @@ export const BINDINGS: readonly Binding[] = [
   ...PLAYER_A.filter((row) =>
     row.action !== "metronomeSound" && row.action !== "adjustGrid" && hotCuePad(row.action ?? "cue")?.clear !== true)
     .map(playerB),
+  // The existing GRID button, requested as an assignable action (#858).
+  // App-owned: no native command ID or preset key is asserted.
+  ...(["a", "b"] as const).map((deck): Binding => ({
+    id: `${deck}.markDownbeat`, group: deck === "a" ? "Player A" : "Player B",
+    pane: deck === "a" ? "Player A" : "Player B", deck,
+    label: "Mark the downbeat here", chord: { key: "" }, action: "markDownbeat",
+  })),
   // The mixer's kill buttons: this app's own, unbound until the person picks a
   // key (an empty chord matches nothing).
   ...(["a", "b"] as const).flatMap((deck): Binding[] =>
@@ -674,6 +735,41 @@ export const BINDINGS: readonly Binding[] = [
     deck,
     command: deck === "a" ? jump.command : jump.command.replace(/^30/, "31"),
   }))),
+  // Next and Previous Track run the skip buttons, which load along the list
+  // deck 1's track came from: Player A has them, Player B has no list to
+  // continue. rekordbox's Export key for both is command + cursor down/up
+  // [OBS], which this app already gives Cursor to Bottom/Top (`toBottom.arrow`),
+  // so they stay unbound in Export; the Performance presets give them keys.
+  { id: "nextTrack", group: "Player A", label: "Next Track", chord: { key: "" }, action: "nextTrack", deck: "a", command: "301a" },
+  { id: "previousTrack", group: "Player A", label: "Previous Track", chord: { key: "" }, action: "previousTrack", deck: "a", command: "301b" },
+  // Performance-only deck commands, unbound in Export as rekordbox leaves
+  // them: the Performance presets give them their keys.
+  ...(["a", "b"] as const).flatMap((deck): Binding[] => ([
+    ["returnToStart", "Return to the beginning of the track", "3057"],
+    ["halveBpm", "Halve the BPM value", "30ac"],
+    ["doubleBpm", "Double the BPM value", "30ad"],
+  ] as const).map(([action, label, command]): Binding => ({
+    id: `${deck === "a" ? "" : "b."}${action}`,
+    group: deck === "a" ? "Player A" : "Player B",
+    label,
+    chord: { key: "" },
+    action,
+    deck,
+    pane: deck === "a" ? "Player A" : "Player B",
+    // The capture's Deck 2 group mirrors Deck 1's except for Halve/Double the
+    // BPM value [OBS static, rekordbox 7.2.19], so those two have no Deck 2
+    // command id; Player B's rows stay app-owned and unbound.
+    ...(deck === "a" ? { command } : action === "returnToStart" ? { command: "3157" } : {}),
+  }))),
+  // The zoom cluster's buttons as keys. Performance presets only: the Export
+  // tree has no zoom command.
+  ...([
+    ["zoomIn", "Zoom In", "3000"],
+    ["zoomOut", "Zoom Out", "3001"],
+    ["zoomReset", "Reset Zoom", "3002"],
+  ] as const).map(([action, label, command]): Binding => ({
+    id: action, group: "General", label, chord: { key: "" }, action, command, pane: "General",
+  })),
   { id: "volumeUp", group: "General", label: "Volume", chord: { key: "F12", metaKey: true }, action: "volumeUp", command: "3003" },
   { id: "volumeDown", group: "General", label: "Volume Down", chord: { key: "F11", metaKey: true }, action: "volumeDown", command: "3004" },
   { id: "mute", group: "General", label: "Mute", chord: { key: "F10", metaKey: true }, action: "mute", command: "3005" },

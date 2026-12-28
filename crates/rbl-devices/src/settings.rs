@@ -45,7 +45,7 @@
 //! over the body alone reproduces the stored value in `DEVSETTING`,
 //! `MYSETTING` and `MYSETTING2`; `DJMMYSETTING` covers the header too [OBS].
 
-use std::path::{Path, PathBuf};
+use std::{io, path::{Path, PathBuf}};
 
 use rbl_onelibrary::settings::StickSettings;
 
@@ -81,6 +81,14 @@ pub enum KeyDisplay {
     #[default]
     Classic,
     Alphanumeric,
+}
+
+/// USB jog-display modes observed in the current rekordbox writer.
+/// Other stored values, including legacy zero, are preserved until explicit selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JogImage {
+    Artwork,
+    Custom,
 }
 
 /// The settings in `DEVSETTING.DAT`, with every byte not understood kept.
@@ -153,6 +161,28 @@ fn padded_string(bytes: &[u8]) -> String {
 }
 
 impl DevSetting {
+    /// The current writer stores this at file offset 0x77 (body offset 15).
+    #[must_use]
+    pub fn jog_image(&self) -> Option<JogImage> {
+        match self.body[15] {
+            1 => Some(JogImage::Artwork),
+            2 => Some(JogImage::Custom),
+            _ => None,
+        }
+    }
+
+    /// An explicit jog choice changes only its byte and the existing body CRC.
+    /// Do not normalize unrelated settings, strings or trailing reserved bytes.
+    #[must_use]
+    pub fn patch_jog_image(bytes: &[u8], mode: JogImage) -> Option<Vec<u8>> {
+        Self::parse(bytes)?;
+        let mut next = bytes.to_vec();
+        next[BODY_AT + 15] = match mode { JogImage::Artwork => 1, JogImage::Custom => 2 };
+        let crc = crc16_xmodem(&next[BODY_AT..BODY_AT + BODY_LEN]);
+        next[BODY_AT + BODY_LEN..BODY_AT + BODY_LEN + 2].copy_from_slice(&crc.to_le_bytes());
+        Some(next)
+    }
+
     /// Parses a file. `None` when it is not a `DEVSETTING.DAT` we understand:
     /// the wrong length, a body length other than 32, or a checksum that
     /// does not match — a file we cannot read faithfully is not one to
@@ -256,6 +286,8 @@ pub struct DeviceSettings {
     pub dev: Option<DevSetting>,
     /// `exportLibrary.db`'s settings, or `None` when the stick has none.
     pub library: Option<StickSettings>,
+    /// Menu-only ownership when the SQL library is genuinely absent.
+    pub legacy_menus: Option<rbl_export::DeviceMenus>,
     /// "Background Color : Device Library": byte 9 of `export.pdb`'s
     /// `property` row, 0 Default to 8 Purple. `None` when the stick has no
     /// `export.pdb` or the row cannot be read.
@@ -272,6 +304,12 @@ pub enum SettingsError {
     Io(#[from] std::io::Error),
     #[error("could not update exportLibrary.db: {0}")]
     Library(#[from] rbl_onelibrary::Error),
+    #[error(transparent)]
+    Root(#[from] rbl_export::ExportError),
+    #[error("The device settings changed. Reopen the device and try again.")]
+    Changed,
+    #[error("The Device Library menu settings could not be updated safely; its settings were left unchanged.")]
+    Menus,
 }
 
 /// Reads what the stick holds. Never fails: a file that is missing or
@@ -283,6 +321,7 @@ pub fn read(mount_point: &Path) -> DeviceSettings {
         return DeviceSettings {
             dev: None,
             library: None,
+            legacy_menus: None,
             device_library_background: None,
             has_device_library: false,
             has_one_library: false,
@@ -291,15 +330,35 @@ pub fn read(mount_point: &Path) -> DeviceSettings {
     read_files(mount_point)
 }
 
+// New legacy writes require plain descendants of the selected mount. The
+// mount itself may be an OS alias, but no internal library path may redirect.
+fn plain_legacy(root: &Path) -> bool {
+    [root.to_path_buf(), root.join("rekordbox")].iter().all(|path|
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()))
+        && std::fs::symlink_metadata(root.join("rekordbox/export.pdb"))
+            .is_ok_and(|meta| meta.file_type().is_file())
+}
+
 fn read_files(mount_point: &Path) -> DeviceSettings {
-    let root = export_root(mount_point);
-    let dev = std::fs::read(root.join("DEVSETTING.DAT"))
+    read_root(&export_root(mount_point))
+}
+
+fn read_dev(root: &Path) -> Option<DevSetting> {
+    std::fs::read(root.join("DEVSETTING.DAT"))
         .ok()
-        .and_then(|bytes| DevSetting::parse(&bytes));
+        .and_then(|bytes| DevSetting::parse(&bytes))
+}
+
+fn pdb_background(bytes: &[u8]) -> Option<u8> {
+    rbl_pdb::Pdb::parse(bytes).ok()?.property().map(|property| property.background_color)
+}
+
+fn read_root(root: &Path) -> DeviceSettings {
+    let dev = read_dev(root);
     let library_path = root.join("rekordbox/exportLibrary.db");
     let has_one_library = library_path.is_file();
     let library = if has_one_library {
-        StickSettings::read(&library_path)
+        rbl_export::snapshot::read_stick_settings(&library_path)
             .map_err(|e| tracing::warn!(path = %library_path.display(), error = %e, "exportLibrary.db unreadable"))
             .ok()
     } else {
@@ -310,12 +369,15 @@ fn read_files(mount_point: &Path) -> DeviceSettings {
     let device_library_background = if has_device_library {
         std::fs::read(&pdb_path)
             .ok()
-            .and_then(|bytes| rbl_pdb::Pdb::parse(&bytes).ok()?.property())
-            .map(|property| property.background_color)
+            .and_then(|bytes| pdb_background(&bytes))
     } else {
         None
     };
-    DeviceSettings { dev, library, device_library_background, has_device_library, has_one_library }
+    let legacy_menus = if plain_legacy(root) && std::fs::symlink_metadata(&library_path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        std::fs::read(&pdb_path).ok().and_then(|bytes| rbl_export::read_device_menus(&bytes).ok().flatten())
+    } else { None };
+    DeviceSettings { dev, library, legacy_menus, device_library_background, has_device_library, has_one_library }
 }
 
 /// Writes the settings back.
@@ -325,8 +387,9 @@ fn read_files(mount_point: &Path) -> DeviceSettings {
 /// stick has one — the tabs cannot invent a library.
 pub fn write(mount_point: &Path, settings: &DeviceSettings) -> Result<(), SettingsError> {
     recover(mount_point)?;
-    let current = read_files(mount_point);
-    write_changes_recovered(mount_point, &current, settings)
+    let root = export_root(mount_point);
+    let current = read_root(&root);
+    write_changes_recovered(mount_point, &root, &current, settings)
 }
 
 /// Writes only the settings groups that changed from a previously read stick.
@@ -341,14 +404,127 @@ pub fn write_changes(
     settings: &DeviceSettings,
 ) -> Result<(), SettingsError> {
     recover(mount_point)?;
-    write_changes_recovered(mount_point, current, settings)
+    write_changes_recovered(mount_point, &export_root(mount_point), current, settings)
 }
 
 fn write_changes_recovered(
     mount_point: &Path,
+    root: &Path,
     current: &DeviceSettings,
     settings: &DeviceSettings,
 ) -> Result<(), SettingsError> {
+    if settings.dev.as_ref().is_none_or(|next| current.dev.as_ref() == Some(next))
+        && settings.library.as_ref().is_none_or(|next| current.library.as_ref() == Some(next))
+        && settings.device_library_background.is_none_or(|next| current.device_library_background == Some(next))
+        && settings.legacy_menus.as_ref().is_none_or(|next| current.legacy_menus.as_ref() == Some(next))
+    {
+        return Ok(());
+    }
+    let publication = settings_publication(mount_point)?;
+    write_changes_locked(mount_point, root, current, settings, &publication)
+}
+
+fn settings_publication(mount_point: &Path) -> Result<rbl_core::durable::Publication, SettingsError> {
+    // An already-conflicted volume needs neither a staging directory nor a write lock.
+    rbl_export::export_root_name(mount_point)?;
+    Ok(rbl_core::durable::Publication::new(mount_point, ".rbxport-publication")?)
+}
+
+/// Applies a panel edit to the settings read after recovery and lock acquisition.
+/// The caller's validation error is retained; no base is read before serialization.
+pub fn edit<E>(
+    mount_point: &Path,
+    change: impl FnOnce(&DeviceSettings) -> Result<DeviceSettings, E>,
+) -> Result<DeviceSettings, E>
+where
+    E: From<SettingsError>,
+{
+    recover(mount_point).map_err(SettingsError::from)?;
+    let publication = settings_publication(mount_point)?;
+    let root = mount_point.join(rbl_export::export_root_name(mount_point).map_err(SettingsError::from)?);
+    let current = read_root(&root);
+    let next = change(&current)?;
+    write_changes_locked(mount_point, &root, &current, &next, &publication)?;
+    Ok(read_root(&root))
+}
+
+fn write_changes_locked(
+    mount_point: &Path,
+    root: &Path,
+    current: &DeviceSettings,
+    settings: &DeviceSettings,
+    publication: &rbl_core::durable::Publication,
+) -> Result<(), SettingsError> {
+    check_settings_root(mount_point, root)?;
+    let staged = stage_settings(root, root.strip_prefix(mount_point).map_err(io::Error::other)?, current, settings, publication)?;
+    publish_settings(mount_point, root, publication, staged)
+}
+
+#[derive(PartialEq, Eq)]
+enum SettingsImage {
+    Missing,
+    Other,
+    File(String),
+}
+
+fn settings_image(path: &Path) -> Result<SettingsImage, SettingsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let digest = rbl_export::incremental::content_digest(path)?.ok_or(SettingsError::Changed)?;
+            Ok(SettingsImage::File(digest))
+        }
+        Ok(_) => Ok(SettingsImage::Other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SettingsImage::Missing),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[derive(Default)]
+struct StagedSettings {
+    inputs: Vec<(&'static str, SettingsImage)>,
+    files: Vec<PathBuf>,
+}
+
+fn check_settings_root(mount_point: &Path, root: &Path) -> Result<(), SettingsError> {
+    if mount_point.join(rbl_export::export_root_name(mount_point)?) != root {
+        return Err(SettingsError::Changed);
+    }
+    Ok(())
+}
+
+fn publish_settings(
+    mount_point: &Path,
+    root: &Path,
+    publication: &rbl_core::durable::Publication,
+    staged: StagedSettings,
+) -> Result<(), SettingsError> {
+    if staged.files.is_empty() {
+        return Ok(());
+    }
+    rbl_export::catalogs::commit_player_catalogs_checked(publication, staged.files, || {
+        check_settings_root(mount_point, root)?;
+        for (path, original) in staged.inputs {
+            if settings_image(&root.join(path))? != original {
+                return Err(SettingsError::Changed);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn stage_settings(
+    root: &Path,
+    relative: &Path,
+    current: &DeviceSettings,
+    settings: &DeviceSettings,
+    publication: &rbl_core::durable::Publication,
+) -> Result<StagedSettings, SettingsError> {
+    const DEV: &str = "DEVSETTING.DAT";
+    const LEGACY: &str = "rekordbox/export.pdb";
+    const ONE: &str = "rekordbox/exportLibrary.db";
+    const WAL: &str = "rekordbox/exportLibrary.db-wal";
+    const CORE: &str = "rekordbox/exportSyncCore.db";
+    const CORE_WAL: &str = "rekordbox/exportSyncCore.db-wal";
     let dev_changed = settings.dev.as_ref().is_some_and(|next| current.dev.as_ref() != Some(next));
     let library_changed = settings
         .library
@@ -356,66 +532,180 @@ fn write_changes_recovered(
         .is_some_and(|next| current.library.as_ref() != Some(next));
     let background_changed = settings.device_library_background.is_some()
         && settings.device_library_background != current.device_library_background;
-    if !dev_changed && !library_changed && !background_changed {
-        return Ok(());
+    let menus_changed = settings.legacy_menus.as_ref().is_some_and(|next| current.legacy_menus.as_ref() != Some(next));
+    let mut staged = StagedSettings::default();
+    let one = root.join(ONE);
+    let update_one = library_changed && one.is_file();
+    if update_one {
+        rbl_export::catalogs::require_no_catalog_rollback_journal(&root.join("rekordbox"))?;
     }
-
-    let root = export_root(mount_point);
-    let publication = rbl_core::durable::Publication::new(mount_point, ".rbxport-publication")?;
-    let relative = root.strip_prefix(mount_point).map_err(std::io::Error::other)?;
-    let staged_root = publication.stage().join(relative);
-    rbl_core::durable::create_dir_all(staged_root.join("rekordbox"))?;
-    let mut files = Vec::new();
-    if dev_changed {
-        if let Some(dev) = &settings.dev {
-            rbl_core::durable::write(&staged_root.join("DEVSETTING.DAT"), &dev.encode())?;
-            files.push(relative.join("DEVSETTING.DAT"));
+    let catalog_changed = library_changed || background_changed || menus_changed;
+    let inputs = [DEV].into_iter().filter(|_| dev_changed)
+        .chain([LEGACY].into_iter().filter(|_| catalog_changed))
+        .chain([ONE].into_iter().filter(|_| library_changed || menus_changed))
+        .chain([WAL, CORE, CORE_WAL].into_iter().filter(|_| update_one));
+    for path in inputs {
+        let image = settings_image(&root.join(path))?;
+        if (path == DEV && image == SettingsImage::Other)
+            || (path == ONE && library_changed && !update_one && image != SettingsImage::Missing)
+        {
+            return Err(SettingsError::Changed);
         }
+        staged.inputs.push((path, image));
     }
-    if library_changed {
-        if let Some(library) = &settings.library {
-            let path = root.join("rekordbox/exportLibrary.db");
-            if path.is_file() {
-                let staged = staged_root.join("rekordbox/exportLibrary.db");
-                std::fs::copy(&path, &staged)?;
-                let wal = root.join("rekordbox/exportLibrary.db-wal");
-                if wal.exists() { std::fs::copy(wal, staged_root.join("rekordbox/exportLibrary.db-wal"))?; }
-                library.write(&staged)?;
-                files.extend([relative.join("rekordbox/exportLibrary.db-wal"), relative.join("rekordbox/exportLibrary.db-shm"), relative.join("rekordbox/exportLibrary.db")]);
+    if staged.inputs.is_empty() {
+        return Ok(staged);
+    }
+    if dev_changed && read_dev(root) != current.dev {
+        return Err(SettingsError::Changed);
+    }
+    if library_changed && !update_one && current.library.is_some() {
+        return Err(SettingsError::Changed);
+    }
+    let background = settings.device_library_background.filter(|_| background_changed);
+    if background_changed && std::fs::read(root.join(LEGACY)).ok()
+        .and_then(|bytes| pdb_background(&bytes)) != current.device_library_background
+    {
+        return Err(SettingsError::Changed);
+    }
+    let staged_root = publication.stage().join(relative);
+    // Plan every requested legacy table before staging any settings group.
+    // A failed second replacement cannot publish the first or DEVSETTING.
+    let legacy_pdb = if menus_changed {
+        let path = root.join("rekordbox/export.pdb");
+        if !std::fs::symlink_metadata(root.join("rekordbox/exportLibrary.db"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return Err(SettingsError::Menus);
+        }
+        if !plain_legacy(root) { return Err(SettingsError::Menus); }
+        let mut bytes = std::fs::read(&path)?;
+        let owned = rbl_export::read_device_menus(&bytes).map_err(|_| SettingsError::Menus)?;
+        if owned != current.legacy_menus { return Err(SettingsError::Menus); }
+        let menus = settings.legacy_menus.as_ref().ok_or(SettingsError::Menus)?;
+        menus.validate_change(owned.as_ref().ok_or(SettingsError::Menus)?).map_err(|_| SettingsError::Menus)?;
+        let menu_settings = StickSettings { categories: menus.categories.clone(), sorts: menus.sorts.clone(),
+            sub_column: menus.sub_column, ..StickSettings::default() };
+        let (categories, sorts) = rbl_export::menu_rows(&menu_settings);
+        for (kind, rows) in [(17, categories), (18, sorts)] {
+            bytes = rbl_pdb::build::replace_single_page_table(&bytes, kind, &rows).ok_or(SettingsError::Menus)?;
+        }
+        if background_changed {
+            let current = rbl_pdb::Pdb::parse(&bytes).ok().and_then(|pdb| pdb.property()).ok_or(SettingsError::Menus)?;
+            let mut property = current;
+            property.background_color = settings.device_library_background.ok_or(SettingsError::Menus)?;
+            let row = rbl_pdb::rows::property_row(&property).ok_or(SettingsError::Menus)?;
+            bytes = rbl_pdb::build::replace_single_page_table(&bytes, 19, &[row]).ok_or(SettingsError::Menus)?;
+        }
+        Some(bytes)
+    } else { None };
+    // A selected device edits both formats. Preflight the PDB menus before
+    // staging OneLibrary, so an unsupported sibling cannot leave a false save.
+    let dual_menu_pdb = match current.library.as_ref().zip(settings.library.as_ref()) {
+        Some((old, next)) if old.categories != next.categories || old.sorts != next.sorts || old.sub_column != next.sub_column => {
+            prepare_dual_menu_pdb(root, next, background)?
+        }
+        _ => None,
+    };
+    rbl_core::durable::create_dir_all(staged_root.join("rekordbox"))?;
+    if let Some(dev) = settings.dev.as_ref().filter(|_| dev_changed) {
+        rbl_core::durable::write(&staged_root.join(DEV), &dev.encode())?;
+        staged.files.push(relative.join(DEV));
+    }
+    if let Some(library) = settings.library.as_ref().filter(|_| update_one) {
+        for (path, original) in staged.inputs.iter().filter(|(path, _)| [ONE, WAL].contains(path)) {
+            let target = staged_root.join(path);
+            match original {
+                SettingsImage::File(_) => {
+                    std::fs::copy(root.join(path), &target)?;
+                    if settings_image(&target)? != *original {
+                        return Err(SettingsError::Changed);
+                    }
+                }
+                SettingsImage::Missing if *path == WAL => {}
+                _ => return Err(SettingsError::Changed),
             }
         }
+        let database = staged_root.join(ONE);
+        if Some(&StickSettings::read(&database)?) != current.library.as_ref() {
+            return Err(SettingsError::Changed);
+        }
+        library.write(&database)?;
+        staged.files.extend([relative.join(WAL), relative.join("rekordbox/exportLibrary.db-shm"), relative.join(ONE)]);
     }
-    if library_changed || background_changed {
+    if let Some(bytes) = legacy_pdb.or(dual_menu_pdb) {
+        rbl_core::durable::write(&staged_root.join("rekordbox/export.pdb"), &bytes)?;
+        staged.files.push(relative.join(LEGACY));
+    } else if library_changed || background_changed {
         let pdb_path = root.join("rekordbox/export.pdb");
         if let Ok(bytes) = std::fs::read(&pdb_path) {
-            let next = updated_pdb(&bytes, library_changed.then_some(settings.library.as_ref()).flatten(), settings.device_library_background);
+            let next = updated_pdb(&bytes, settings.library.as_ref().filter(|_| library_changed), background);
             if next != bytes {
                 rbl_core::durable::write(&staged_root.join("rekordbox/export.pdb"), &next)?;
-                files.push(relative.join("rekordbox/export.pdb"));
+                staged.files.push(relative.join(LEGACY));
             }
         }
     }
-    publication.commit(&files)?;
-    Ok(())
+    Ok(staged)
+}
+
+// Called only for an explicit menu edit, while publication owns the device.
+fn prepare_dual_menu_pdb(root: &Path, next: &StickSettings, background: Option<u8>) -> Result<Option<Vec<u8>>, SettingsError> {
+    let path = root.join("rekordbox/export.pdb");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(_) => {
+            if !plain_legacy(root) { return Err(SettingsError::Menus); }
+            let bytes = std::fs::read(&path)?;
+            let owned = rbl_export::read_device_menus(&bytes).map_err(|_| SettingsError::Menus)?.ok_or(SettingsError::Menus)?;
+            let menus = rbl_export::DeviceMenus {
+                categories: rbl_onelibrary::settings::renumbered(&next.categories),
+                sorts: rbl_onelibrary::settings::renumbered(&next.sorts),
+                sub_column: next.sub_column,
+            };
+            menus.validate_change(&owned).map_err(|_| SettingsError::Menus)?;
+            let mut updated = updated_pdb_fields(&bytes, Some(next), background, false);
+            let (categories, sorts) = rbl_export::menu_rows(next);
+            for (kind, rows) in [(17, categories), (18, sorts)] {
+                updated = rbl_pdb::build::replace_single_page_table(&updated, kind, &rows)
+                    .or_else(|| rbl_pdb::build::replace_table(&updated, kind, &rows))
+                    .ok_or(SettingsError::Menus)?;
+            }
+            Ok(Some(updated))
+        }
+    }
 }
 
 /// `export.pdb` with the device panel's changes applied.
 ///
 /// The colour comments and the device name live in both databases.
 /// rekordbox renames a colour comment in `export.pdb` too, and a player reads
-/// its names from there [OBS 7.2.11]. The `property` row carries the device
+/// its names from there [OBS 7.2.11]. A player that reads only `export.pdb`
+/// takes its browse categories, sorts and right column from there too
+/// (#619). The `property` row carries the device
 /// name beside the Device Library background colour [OBS 7.2.14]. A table
 /// that cannot be replaced is left as it was.
 fn updated_pdb(bytes: &[u8], library: Option<&StickSettings>, background: Option<u8>) -> Vec<u8> {
+    updated_pdb_fields(bytes, library, background, true)
+}
+
+fn updated_pdb_fields(bytes: &[u8], library: Option<&StickSettings>, background: Option<u8>, include_menus: bool) -> Vec<u8> {
     let mut next = bytes.to_vec();
     if let Some(library) = library {
-        let rows: Vec<Vec<u8>> = library
+        let colors: Vec<Vec<u8>> = library
             .colors
             .iter()
             .map(|c| rbl_pdb::rows::color_row(u16::try_from(c.id).unwrap_or(0), &c.name))
             .collect();
-        if let Some(replaced) = rbl_pdb::build::replace_single_page_table(&next, 6, &rows) {
-            next = replaced;
+        let mut tables = vec![(6, colors)];
+        if include_menus {
+            let (categories, sorts) = rbl_export::menu_rows(library);
+            tables.extend([(17, categories), (18, sorts)]);
+        }
+        for (page_type, rows) in tables {
+            if let Some(replaced) = rbl_pdb::build::replace_single_page_table(&next, page_type, &rows) {
+                next = replaced;
+            }
         }
     }
     let property = rbl_pdb::Pdb::parse(&next).ok().and_then(|pdb| pdb.property());
@@ -441,8 +731,18 @@ fn updated_pdb(bytes: &[u8], library: Option<&StickSettings>, background: Option
 }
 
 /// Recover all device publication journals before exposing database files.
+///
+/// By path alone: [`read`], [`edit`] and the other settings entry points call
+/// this and hold no volume. A workflow that captured the stick's volume first
+/// uses [`recover_bound`].
 pub fn recover(mount_point: &Path) -> std::io::Result<()> {
     rbl_export::recover(mount_point)
+}
+
+/// [`recover`] that refuses a `mount_point` that vanished or no longer names
+/// the volume `volume` captured, before and while it takes the write lock.
+pub fn recover_bound(mount_point: &Path, volume: &rbl_core::durable::VolumeIdentity) -> std::io::Result<()> {
+    rbl_export::recover_bound(mount_point, volume)
 }
 
 #[cfg(test)]
@@ -462,6 +762,32 @@ mod tests {
         0x01, 0x01, 0x04, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8f, 0x1a, 0x00, 0x00,
     ];
+
+    #[test]
+    fn explicit_jog_mode_changes_only_its_byte_and_crc() {
+        let mut original = DevSetting::default().encode();
+        original[0x44..0x48].copy_from_slice(b"test");
+        original[BODY_AT + 10] = 0x7f;
+        original[FILE_LEN - 1] = 0xa5;
+        for old in [0, 1, 2, 0xff] {
+            original[0x77] = old;
+            let crc = crc16_xmodem(&original[BODY_AT..BODY_AT + BODY_LEN]);
+            original[BODY_AT + BODY_LEN..BODY_AT + BODY_LEN + 2].copy_from_slice(&crc.to_le_bytes());
+            for (mode, byte) in [(JogImage::Artwork, 1), (JogImage::Custom, 2)] {
+                let next = DevSetting::patch_jog_image(&original, mode).unwrap();
+                assert_eq!(next[0x77], byte);
+                assert_eq!(DevSetting::parse(&next).unwrap().jog_image(), Some(mode));
+                for index in 0..FILE_LEN {
+                    if index != 0x77 && !(BODY_AT + BODY_LEN..BODY_AT + BODY_LEN + 2).contains(&index) {
+                        assert_eq!(next[index], original[index], "byte {index}");
+                    }
+                }
+                assert_eq!(DevSetting::patch_jog_image(&next, mode).unwrap(), next);
+            }
+        }
+        original[0x77] ^= 1;
+        assert!(DevSetting::patch_jog_image(&original, JogImage::Artwork).is_none());
+    }
 
     #[test]
     fn the_crc_is_the_one_the_real_files_carry() {
@@ -547,6 +873,7 @@ mod tests {
         let current = DeviceSettings {
             dev: Some(DevSetting::default()),
             library: Some(StickSettings::default()),
+            legacy_menus: None,
             device_library_background: None,
             has_device_library: true,
             has_one_library: true,
@@ -566,6 +893,35 @@ mod tests {
         let written = read(stick.path()).dev.expect("the display file remains readable");
         assert_eq!(written.color, WaveformColor::Rgb);
         assert!(!stick.path().join("PIONEER/rekordbox/exportLibrary.db").exists());
+    }
+
+    #[test]
+    fn a_wal_commit_after_staging_blocks_both_settings_groups() {
+        let stick = tempfile::tempdir().unwrap();
+        let mount = stick.path();
+        assert!(rbl_export::create_library(mount, None, &[], None).unwrap());
+        let root = export_root(mount);
+        let database = root.join("rekordbox/exportLibrary.db");
+        let classic = root.join("rekordbox/export.pdb");
+        let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        writer.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+        let current = read_root(&root);
+        let mut next = current.clone();
+        next.library.as_mut().unwrap().device_name = "Panel name".into();
+        next.dev.get_or_insert_default().color = WaveformColor::Rgb;
+        let publication = settings_publication(mount).unwrap();
+        let staged = stage_settings(&root, root.strip_prefix(mount).unwrap(), &current, &next, &publication).unwrap();
+
+        writer.execute("UPDATE property SET deviceName='External name'", []).unwrap();
+        let paths = [database.clone(), database.with_extension("db-wal"), classic];
+        let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+        let error = publish_settings(mount, &root, &publication, staged).unwrap_err();
+        assert!(error.to_string().contains("device settings changed"), "{error}");
+        assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+        assert!(!root.join("DEVSETTING.DAT").exists());
+        assert!(!rbl_export::recovery_pending(mount));
     }
 
     #[test]
@@ -600,6 +956,160 @@ mod tests {
         write_changes(stick.path(), &back, &blue).unwrap();
         assert_eq!(read(stick.path()).device_library_background, Some(7));
         assert_eq!(std::fs::read(&library_path).unwrap(), library_before);
+    }
+
+    // A valid menu can have more than one data page after another writer edits it.
+    fn split_sort_pages(bytes: &[u8]) -> Vec<u8> {
+        use rbl_pdb::build::{PageBuilder, PAGE_HEADER_LEN};
+        let pdb = rbl_pdb::Pdb::parse(bytes).unwrap();
+        let size = usize::try_from(pdb.page_size).unwrap();
+        let table = pdb.table(rbl_pdb::PageType::Sorts).unwrap();
+        let rows: Vec<_> = pdb.rows(table).iter().map(|row| bytes[row.offset..row.offset + 8].to_vec()).collect();
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let entry = (0..usize::try_from(word(8)).unwrap()).map(|i| 28 + i * 16).find(|at| word(*at) == 18).unwrap();
+        let first = usize::try_from(word(entry + 8)).unwrap();
+        let data = word(first * size + PAGE_HEADER_LEN + 4);
+        let extra = u32::try_from(bytes.len() / size).unwrap();
+        let candidate = extra + 1;
+        let sequence = word(0x14);
+        let mut out = bytes.to_vec();
+        for (index, next, entries) in [(data, extra, &rows[..8]), (extra, candidate, &rows[8..])] {
+            let mut page = PageBuilder::new(size, index, 18, next);
+            for row in entries { page.push_row(row); }
+            let at = usize::try_from(index).unwrap() * size;
+            out.resize(out.len().max(at + size), 0);
+            out[at..at + size].copy_from_slice(&page.finish_with(sequence));
+        }
+        for (at, value) in [(entry + 4, candidate), (entry + 12, extra), (0x0c, candidate + 1), (0x14, sequence + 1)] {
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(rbl_export::read_device_menus(&out).unwrap().is_some());
+        out
+    }
+
+    #[test]
+    fn dual_menu_edit_updates_valid_split_sort_pages() {
+        let stick = tempfile::tempdir().unwrap();
+        rbl_export::create_library(stick.path(), None, &[], None).unwrap();
+        let pdb_path = stick.path().join("PIONEER/rekordbox/export.pdb");
+        let original = std::fs::read(&pdb_path).unwrap();
+        let fragmented = split_sort_pages(&original);
+        assert!(rbl_pdb::build::replace_single_page_table(&fragmented, 18, &[]).is_none());
+        std::fs::write(&pdb_path, &fragmented).unwrap();
+        let current = read(stick.path());
+        let mut next = current.clone();
+        let library = next.library.as_mut().unwrap();
+        library.sub_column = Some(2);
+        let playlist = library.categories.iter_mut().find(|slot| slot.menu_item == 17).unwrap();
+        playlist.seq = 1;
+        library.categories.iter_mut().find(|slot| slot.menu_item == 2).unwrap().seq = 5;
+        write_changes(stick.path(), &current, &next).unwrap();
+        let written = std::fs::read(&pdb_path).unwrap();
+        let menus = rbl_export::read_device_menus(&written).unwrap().unwrap();
+        assert_eq!(menus.sub_column, Some(2));
+        let one = StickSettings::read(&stick.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let by_id = |mut slots: Vec<rbl_onelibrary::settings::MenuSlot>| { slots.sort_by_key(|slot| slot.id); slots };
+        assert_eq!(by_id(menus.categories), by_id(one.categories));
+        assert_eq!(by_id(menus.sorts), by_id(one.sorts));
+        assert_eq!(one.sub_column, Some(2));
+        // No other table's pages may change.
+        let pdb = rbl_pdb::Pdb::parse(&fragmented).unwrap();
+        for table in &pdb.tables {
+            if matches!(table.page_type, rbl_pdb::PageType::Categories | rbl_pdb::PageType::Sorts) { continue; }
+            let size = usize::try_from(pdb.page_size).unwrap();
+            let pages: std::collections::BTreeSet<_> = pdb.rows(table).iter()
+                .map(|row| row.offset / size).chain([usize::try_from(table.first_page).unwrap()]).collect();
+            for page in pages {
+                let at = page * size;
+                assert_eq!(&written[at..at + size], &fragmented[at..at + size]);
+            }
+        }
+    }
+
+    #[test]
+    fn dual_menu_edit_distinguishes_absent_from_unreadable_or_unsupported_pdb() {
+        for kind in ["absent", "unreadable", "unsupported"] {
+            let stick = tempfile::tempdir().unwrap();
+            rbl_export::create_library(stick.path(), None, &[], None).unwrap();
+            let path = stick.path().join("PIONEER/rekordbox/export.pdb");
+            if kind == "unsupported" {
+                let mut bytes = std::fs::read(&path).unwrap();
+                let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                for i in 0..usize::try_from(count).unwrap() {
+                    let at = 28 + i * 16;
+                    if bytes[at..at + 4] == 18_u32.to_le_bytes() { bytes[at..at + 4].copy_from_slice(&99_u32.to_le_bytes()); }
+                }
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                if kind == "unreadable" { std::fs::create_dir(&path).unwrap(); }
+            }
+            let current = read(stick.path());
+            let one_path = stick.path().join("PIONEER/rekordbox/exportLibrary.db");
+            let before_one = std::fs::read(&one_path).unwrap();
+            let before_pdb = std::fs::read(&path).ok();
+            let mut next = current.clone();
+            next.library.as_mut().unwrap().sub_column = Some(2);
+            let result = write_changes(stick.path(), &current, &next);
+            if kind == "absent" {
+                result.unwrap();
+                assert_eq!(read(stick.path()).library.unwrap().sub_column, Some(2));
+                assert!(!path.exists());
+            } else {
+                assert!(result.is_err(), "{kind} sibling must not falsely report a dual menu save");
+                assert_eq!(std::fs::read(&one_path).unwrap(), before_one);
+                assert_eq!(std::fs::read(&path).ok(), before_pdb);
+                // An unrelated display edit does not request a menu rewrite.
+                let mut display = current.clone();
+                display.dev.get_or_insert_with(DevSetting::default).position = WaveformPosition::Left;
+                write_changes(stick.path(), &current, &display).unwrap();
+                assert_eq!(std::fs::read(&one_path).unwrap(), before_one);
+                assert_eq!(std::fs::read(&path).ok(), before_pdb);
+                let displayed = read(stick.path());
+                let mut renamed = displayed.clone();
+                renamed.library.as_mut().unwrap().device_name = "Menu unchanged".into();
+                write_changes(stick.path(), &displayed, &renamed).unwrap();
+                assert_eq!(read(stick.path()).library.unwrap().device_name, "Menu unchanged");
+                if kind == "unsupported" {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+                    assert!(pdb.table(rbl_pdb::PageType::Sorts).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_change_is_written_into_export_pdb_too() {
+        let stick = tempfile::tempdir().unwrap();
+        assert!(rbl_export::create_library(stick.path(), None, &[], None).unwrap());
+        let current = read(stick.path());
+
+        // BPM shown as a category and chosen as the column beside the title.
+        let mut next = current.clone();
+        let library = next.library.as_mut().unwrap();
+        let bpm = library.categories.iter_mut().find(|c| c.menu_item == 5).unwrap();
+        bpm.visible = true;
+        bpm.seq = 11;
+        library.sub_column = Some(5);
+        write_changes(stick.path(), &current, &next).unwrap();
+
+        let bytes = std::fs::read(stick.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+        let rows = |kind| {
+            let table = pdb.table(kind).unwrap();
+            pdb.rows(table).iter().map(|row| bytes[row.offset..row.offset + 8].to_vec()).collect::<Vec<_>>()
+        };
+        let (categories, sorts) = rbl_export::menu_rows(next.library.as_ref().unwrap());
+        assert_eq!(rows(rbl_pdb::PageType::Categories), categories);
+        assert_eq!(rows(rbl_pdb::PageType::Sorts), sorts);
+        // The bytes themselves, not only menu_rows' output: BPM shown eleventh,
+        // BPM the right column, and COMMENTS no longer the right column.
+        let categories_written = rows(rbl_pdb::PageType::Categories);
+        let sorts_written = rows(rbl_pdb::PageType::Sorts);
+        assert!(categories_written.contains(&vec![0x05, 0x00, 0x06, 0x00, 0x05, 0x00, 0x0b, 0x00]));
+        assert!(sorts_written.contains(&vec![0x05, 0x00, 0x04, 0x00, 0x02, 0x05, 0x00, 0x00]));
+        assert!(sorts_written.contains(&vec![0x15, 0x00, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00]));
     }
 
     #[test]

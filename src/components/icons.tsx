@@ -20,6 +20,36 @@ export const ArtworkImportIcon = (props: IconProps) => (
   </svg>
 );
 
+/**
+ * rekordbox 7's `skins/artworkPart_on.svg` glyph, rects verbatim and framed to
+ * its 10-unit clip: four rows, the browser button for "Show the upper part of
+ * the artwork.". The outlined square around it is the button's own border.
+ */
+export const ArtworkPartIcon = (props: IconProps) => (
+  <svg viewBox="4 4 10 10" aria-hidden focusable="false" {...props}>
+    <g fill="currentColor">
+      <rect x="4" y="4" width="2.0339" height="1.62796"/> <rect x="4" y="6.79053" width="2.0339" height="1.62796"/>
+      <rect x="4" y="9.5813" width="2.0339" height="1.62796"/> <rect x="4" y="12.3721" width="2.0339" height="1.62796"/>
+      <rect x="6.88135" y="4" width="7.11864" height="1.62796"/> <rect x="6.88135" y="6.79077" width="7.11864" height="1.62796"/>
+      <rect x="6.88135" y="9.5813" width="7.11864" height="1.62796"/> <rect x="6.88135" y="12.3721" width="7.11864" height="1.62796"/>
+    </g>
+  </svg>
+);
+
+/**
+ * rekordbox 7's `skins/artworkAll_on.svg` glyph, rects verbatim: three taller
+ * rows, the browser button for "Show the entire artwork.".
+ */
+export const ArtworkAllIcon = (props: IconProps) => (
+  <svg viewBox="4 4 10 10" aria-hidden focusable="false" {...props}>
+    <g fill="currentColor">
+      <rect x="4" y="4" width="1.99997" height="2.22219"/> <rect x="4" y="7.88867" width="1.99997" height="2.22219"/>
+      <rect x="4" y="11.7778" width="1.99997" height="2.22219"/> <rect x="7" y="4" width="6.99991" height="2.22219"/>
+      <rect x="7" y="7.88867" width="6.99991" height="2.22219"/> <rect x="7" y="11.7778" width="6.99991" height="2.22219"/>
+    </g>
+  </svg>
+);
+
 export const ClearCircleIcon = (props: IconProps) => (
   <svg viewBox="0 0 11 11" aria-hidden focusable="false" {...props}>
     <path fillRule="evenodd" fill="currentColor" d="M5.5 0a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11Zm2.83 3.38-.71-.71L5.5 4.79 3.38 2.67l-.71.71L4.79 5.5 2.67 7.62l.71.71L5.5 6.21l2.12 2.12.71-.71L6.21 5.5Z"/>
@@ -129,6 +159,13 @@ export const GridLockIcon = (props: IconProps) => (
 export const GridMarkIcon = (props: IconProps) => (
   <svg viewBox="0 0 48 46" aria-hidden focusable="false" {...props}>
     <rect x="22.4" y="10.3" width="3.2" height="12.7" fill="currentColor"/> <rect className="head" x="22.4" y="23" width="3.2" height="12.85" fill="currentColor"/>
+  </svg>
+);
+
+/** Set 1st Bar: the mark's line with a flag where the bar count starts. */
+export const GridFirstBarIcon = (props: IconProps) => (
+  <svg viewBox="0 0 48 46" aria-hidden focusable="false" {...props}>
+    <rect x="22.4" y="10.3" width="3.2" height="25.55" fill="currentColor"/> <rect x="25.6" y="10.3" width="9" height="7" fill="currentColor"/>
   </svg>
 );
 
@@ -264,6 +301,13 @@ export const MagnifierPlusIcon = (props: IconProps) => (
   </svg>
 );
 
+/** rekordbox's `skins/mytag_off.svg` glyph, the tag of the My Tag box. */
+export const MyTagIcon = (props: IconProps) => (
+  <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
+    <path fillRule="evenodd" d="M13.6 4.4 8.7 4 2 10.7 7.4 16l6.7-6.7zM11 8.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z" fill="currentColor"/>
+  </svg>
+);
+
 export const NoteIcon = (props: IconProps) => (
   <svg viewBox="0 0 14 12" aria-hidden focusable="false" {...props}>
     <path d="M9 0v8.2a2.3 2.3 0 1 1-1.4-2.1V2.2L4 3.2v6.2a2.3 2.3 0 1 1-1.4-2.1V1.6z" fill="currentColor"/>
@@ -363,6 +407,40 @@ export const StarLitIcon = (props: IconProps) => (
 export const SubBrowseIcon = (props: IconProps) => (
   <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
     <rect x="3" y="4" width="6" height="10" fill="currentColor"/> <rect x="3.5" y="4.5" width="11" height="9" fill="none" stroke="currentColor" strokeWidth="1"/>
+  </svg>
+);
+
+/** The Sub-Browser button's counterpart for the below-main orientation. */
+export const SubBrowseBelowIcon = (props: IconProps) => (
+  <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
+    <rect x="3.5" y="3.5" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1"/> <rect x="3" y="9" width="12" height="5.5" fill="currentColor"/>
+  </svg>
+);
+
+/** rekordbox 7's `skins/playListPalette_on.svg` glyph, framed to its 10-unit clip. */
+export const PaletteIcon = (props: IconProps) => (
+  <svg viewBox="0 0 10 10" aria-hidden focusable="false" {...props}>
+    <path fill="currentColor" d="M0 0h2v2.22H0zM0 3.89h2v2.22H0zM0 7.78h2V10H0zM3 0h7v2.22H3zM3 3.89h7v2.22H3zM3 7.78h7V10H3z"/>
+  </svg>
+);
+
+/** The palette's show-tracks button: `skins/brows_tagListPalette_btn_off.svg`, the list and its chevron. */
+export const PaletteListIcon = (props: IconProps) => (
+  <svg viewBox="0 0 29 10" aria-hidden focusable="false" {...props}>
+    <path fill="currentColor" d="M0 0h2v2H0zM0 4h2v2H0zM0 8h2v2H0zM4 0h10v2H4zM4 4h10v2H4zM4 8h10v2H4z"/> <path fill="currentColor" d="M23.91 8 19 2h2.18l2.73 3.21L26.63 2H29z"/>
+  </svg>
+);
+
+/** The button at the end of a palette's name, which opens its menu. */
+export const PaletteMenuIcon = (props: IconProps) => (
+  <svg viewBox="0 0 13 13" aria-hidden focusable="false" {...props}>
+    <rect x="1" y="0.5" width="11" height="12" rx="1" fill="none" stroke="currentColor"/> <path d="M3.5 4h6M3.5 6.5h6M3.5 9h6" stroke="currentColor"/>
+  </svg>
+);
+
+export const SortArrowIcon = (props: IconProps) => (
+  <svg viewBox="0 0 8 10" aria-hidden focusable="false" {...props}>
+    <path d="M4 9.5v-8M1 4.5l3-3 3 3" fill="none" stroke="currentColor" strokeWidth="1.2"/>
   </svg>
 );
 

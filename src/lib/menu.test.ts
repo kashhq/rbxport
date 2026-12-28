@@ -14,8 +14,9 @@ describe("menu", () => {
   });
 
   it("leaves Track › Analyze Track to the command, which refuses a read-only library itself", () => {
-    expect(menuCommand("analyze-track")?.writes).toBe(false);
-    expect(resolveMenu("analyze-track", true)).toEqual({ action: "analyze-track" });
+    expect(resolveMenu("analyze-track", true)).toMatchObject({
+      action: "bar-command", item: { action: "analyseSelection", owner: "list", writes: false },
+    });
   });
 
   it("hands a Track or Playlist menu item to its shared command", () => {
@@ -30,6 +31,12 @@ describe("menu", () => {
   });
 
   it("refuses a Track or Playlist menu write on a protected library, as rekordbox does", () => {
+    expect(resolveMenu("sort-items", false)).toMatchObject({
+      action: "bar-command", item: { action: "sortItems", owner: "tree" },
+    });
+    expect(resolveMenu("sort-items", true, true)).toEqual({
+      refused: "Editing is locked by Library Protection. Turn it off in Preferences to edit.",
+    });
     expect(resolveMenu("delete-playlist", true, true)).toEqual({
       refused: "Editing is locked by Library Protection. Turn it off in Preferences to edit.",
     });
@@ -71,9 +78,22 @@ describe("menu", () => {
     expect(resolveMenu("missing", true)).toEqual({ action: "missing" });
   });
 
+  it("opens the Duplicated File Manager on a read-only library", () => {
+    // Its list only reads; Merge is greyed.
+    expect(resolveMenu("duplicates", true)).toEqual({ action: "duplicates" });
+    expect(menuCommand("duplicates")?.writes).toBe(false);
+  });
+
   it("says why rather than doing nothing", () => {
     const outcome = resolveMenu("import", true);
     expect(outcome).not.toBeNull();
     expect(outcome).toHaveProperty("refused");
   });
+});
+
+
+it("guards library writes and ignores an unregistered native destination", () => {
+  expect(resolveMenu("add-to-playlist", true)).toHaveProperty("refused");
+  expect(resolveMenu("import-playlist", true)).toHaveProperty("refused");
+  expect(resolveMenu("export-track:unregistered", true)).toBeNull();
 });

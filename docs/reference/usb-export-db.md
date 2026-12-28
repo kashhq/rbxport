@@ -312,8 +312,15 @@ The subtype and trailer words are required for the tested CDJ-3000 path.
 Leaving them zero produced a named but empty playlist even though a
 semantic reader could find every track. The trailer meanings remain
 uncharacterized; the writer reproduces rekordbox's values. `audio_format`
-is derived from the final exported filename: MP3=1, M4A/AAC=4, FLAC=5,
+is derived from the final exported filename: MP3=1, standalone AAC=2, AAC in M4A=4, ALAC in M4A=6, FLAC=5,
 WAV=11, AIFF=12. A converted track must use its destination format.
+Older RBXport AAC exports with type 4 remain verifiable. An unchanged sync can
+reuse them; a normal database rebuild corrects the type without recopying audio.
+M4A codec metadata is inspected only when rebuilding a database that needs it;
+unchanged receipt-based sync does not probe audio again. Older ALAC records
+labeled M4A type 4 remain verifiable and are refined by a normal database
+rebuild when their source is available. Known ALAC type 6 is preserved on
+carried records. Compatibility conversion always writes the destination format.
 
 The words at `0x04`, `0x14` and `0x18` are columns of rekordbox's
 DJDBCONTENT table, which the XDJ-700 1.15 firmware also names: CONTENTLINK,
@@ -323,12 +330,26 @@ DBID go at `0x14` and `0x18`, the same two numbers as `exportLibrary.db`'s
 all 1563 tracks agree between the two databases; `0x04` there equals
 `content.contentLink`, `0xc0700` on all but one track, and the byte at
 `0x56` equals `content.analysedBits`, 41]. The writer fills `0x14` and
-`0x18` (#342). It leaves `0x04` at 0, as it leaves `contentLink` empty in
-`exportLibrary.db`: what rekordbox derives the value from is [UNKNOWN].
+`0x18` (#342), and `0x04` with the same value as `contentLink` (#640):
+the library row's `ContentLink & 0xc1600 | 0x100`, as rekordbox 7.2.19's
+`DatabaseMediator::export_track_data_to_db` (`0x1009b84dc`) computes it.
+Those bits are what rekordbox reads as current analysis:
+`RowDataTrack::isAnalyzedOldVer` (`0x10008a5b0`) wants `0x200`, `0x400`,
+`0x40000` and `0x80000` (`0xc0000` is the 3-band waveform, which
+`clear3BandAnalyzed` clears) and `Analysed & 0x20`. A zero link made
+rekordbox say "Some tracks in the device were analyzed by an older version
+of rekordbox." A track kept from the stick keeps the stick's value.
 
-String slots: 0 ISRC, 7 hot-cue auto-load, 10 date added, 11 release date, 12 mix name, 14
-analyze path, 15 analyze date, 16 comment, 17 title, 19 filename, 20 file
+String slots: 0 ISRC, 7 hot-cue auto-load, 10 date created, 11 release date, 12 mix name, 14
+analyze path, 15 date added, 16 comment, 17 title, 19 filename, 20 file
 path. **Unused slots must point at a real empty string, not at 0**.
+
+Slot 15 is what a player shows and sorts as DATE ADDED: rekordbox's
+`StockDate`. Slot 10 holds `DateCreated`, the file's creation date
+[OBS rekordbox 7 export, XDJ-1000: a track with DateCreated 2025-08-07 and
+StockDate 2025-08-12 shows 2025-08-12 under DATE ADDED; with slot 15 empty
+the column shows only its icon and the list is not sorted by date]. Older
+references name slot 15 the analyze date.
 
 Slot 7 contains `"ON"` when the source track enables hot-cue auto-load,
 otherwise an empty string. This must agree with OneLibrary's
@@ -348,8 +369,12 @@ Other rows worth the detail:
   id, folder flag, then the name at offset 20 — five words, not four.
 - **Playlist entry**: entry index, track id, playlist id. 12 bytes.
 - **Colors**: 8-byte prefix, id as u8 at 4 and u16 at 5,
-  name at 8. Eight fixed labels in rekordbox's order — Pink, Red, Orange,
-  Yellow, Green, Aqua, Blue, Purple.
+  name at 8. Eight rows, ids 1 to 8 in rekordbox's order (Pink, Red,
+  Orange, Yellow, Green, Aqua, Blue, Purple), named by the stick's own
+  colour comments (`color.name` in `exportLibrary.db`). A stick without
+  `exportLibrary.db` takes the library's names (`djmdColor.Commnt`, stock
+  where NULL or empty); one that has it keeps its own, which the device
+  panel's Color tab edits.
 - **Artwork**: u32 id plus an inline string naming the image, e.g.
   `/PIONEER/Artwork/00001/a1.jpg`.
 - **Genres, labels, keys**: id plus name, keys writing the id twice.
@@ -383,9 +408,26 @@ was the cause; both now match rekordbox].
 
 The exact rows are embedded in Appendix A.
 
-`columns`, `history_playlists` and `history_entries` are written as captured
-rekordbox bytes rather than re-encoded, to stop drift;
-the column names are UTF-16 wrapped in `0xfffa`/`0xfffb` markers.
+`columns` is written as captured rekordbox bytes rather than re-encoded, to
+stop drift; the column names are UTF-16 wrapped in `0xfffa`/`0xfffb` markers.
+
+### Browse categories and sorts (types 17 and 18)
+
+These two tables hold the device panel's Category, Sort and Column tabs. A
+player that reads only `export.pdb`, such as the XDJ-1000, takes its browse
+menu from them, not from `exportLibrary.db` (#619). Appendix A has the rows at
+rekordbox's defaults. An export and a device-panel save encode the stick's own
+settings (`rbl_export::menu_rows`): the hidden rows by id, then the shown rows
+by position.
+
+| Table | Row (8 bytes) |
+|---|---|
+| `categories` (17) | `u16` menu item, `u16` `category_id`, a byte fixed per menu item (99 for most), flags (bit 0 hidden), `u16` position among the shown rows (0 when hidden) |
+| `sorts` (18) | `u16` menu item, `u16` `sort_id`, flags (bit 0 off, bit 1 the column beside the track name), `u8` position among the active rows (0 when off), `u16` 0 |
+
+What the per-item byte and the upper category flag bits (MATCHING carries
+bit 1) mean is [UNKNOWN]. They did not change when a category was shown
+[OBS rekordbox 7, #619], so they are taken from the reference rows.
 
 ### `property` row (type 19)
 
@@ -541,7 +583,9 @@ The CDJ-3000 validation here does not establish that the player reads this file 
 path is `export.pdb` plus the ANLZ tree. It is rekordbox's device panel that
 needs it, and it is where the per-device settings rekordbox shows live:
 device name, browse categories, sort options, sub-column, the eight colour
-comments. `DEVSETTING.DAT` does *not* carry those.
+comments. `DEVSETTING.DAT` does *not* carry those. A new stick's colour
+comments are the library's (Preferences › Advanced › Browse › Color); after
+that each stick keeps its own, as rekordbox's per-device names do.
 
 ## 7. The analysis bundle
 
@@ -606,6 +650,19 @@ ignores it is wrong by exactly that much.
 
 `PQT2` mirrors the grid with a per-beat u16 whose derivation is unknown.
 
+Its header word at byte 36 (after the 12-byte frame) is rekordbox's **Set 1st
+Bar**: the 1-based `PQTZ` beat that starts bar 1, or 0 when the user never
+moved it. A December 2026 rekordbox export whose track had bar 1 set to
+its 7th beat carried 7 there, and a DJ controller counted bars from that beat
+[OBS]. Tracks with a moved first bar can carry an otherwise empty `PQT2`
+holding only this word, and a track without one may have no `PQT2` at all
+[OBS]. The word sits outside the per-beat data and its checksum, so rbxport
+keeps it whenever it empties or refits `PQT2`, takes the stick's value on a
+USB import that brings a `PQT2`, and writes it from the GRID panel's
+**Set the 1st bar here**. That button makes the beat nearest the playhead a 1
+without moving any beat. Whether rekordbox also renumbers, and where it moves
+bar 1 after other grid edits, is [UNKNOWN]; rbxport keeps bar 1 on its beat.
+
 ### Waveforms
 
 | Tag | File | Stride | Columns | Payload |
@@ -613,10 +670,17 @@ ignores it is wrong by exactly that much.
 | `PWAV` | DAT | 1 | 400 | `wwwhhhhh` — 3 bits whiteness, 5 bits height |
 | `PWV2` | DAT | 1 | 100 | height alone, 1-15 — **no whiteness bits** |
 | `PWV3` | EXT | 1 | 150/s | same encoding |
-| `PWV4` | EXT | 6 | 1200 | `peak>>1`, 0, 0, then low, mid, high (red, green, blue) |
+| `PWV4` | EXT | 6 | 1200 | peak, two local summary fields, then low, mid, high (red, green, blue); device exports replace bytes 1/2 with 255/127 |
 | `PWV5` | EXT | 2 | 150/s | be16 `rrrgggbbbhhhhh00`, red/green/blue = low/mid/high |
 | `PWV6` | 2EX | 3 | 1200 | low, mid, high |
 | `PWV7` | 2EX | 3 | 150/s | `band>>1` |
+
+The device `PWV4` conversion changes only the exported copy's two summary
+fields. Local signed-minimum and bass-peak values are retained in the library,
+and the overview height and RGB channels pass through unchanged. Older export
+receipts reprocess the analysis on the next sync while reusing unchanged audio.
+The legacy band-column `PWV5` encoder emits white at zero height for silence,
+matching the production analyser rather than writing an all-black colour.
 
 **The five-bit tags do not share a ceiling.** `PWAV` stops at 25, `PWV2` at
 15, the detail tags use all 31. A renderer that
@@ -732,6 +796,26 @@ below. The behavior of out-of-range codes on the player is not established.
 | D or L (4 or 12) | 60 |
 | Other slots, including memory | 0 |
 
+That table is the CDJ-3000 3.20 firmware's own serializer; its A-D match
+rekordbox's COLORFUL HOT CUE color. rekordbox's export instead takes the RGB from the
+HOT CUE color chosen in Preferences › View › Color, `HotCueColorType` in
+`rekordbox3.settings`. [OBS rekordbox 7.3.0 with CDJ chosen, 17 Dec 2026]
+An uncoloured hot cue A and B were written with code 0 and RGB `1AFF00`
+(index 22), and `exportLibrary.db` got no cue row for them. A CDJ-3000 3.20
+(AtEmu) drew both green. On a stick whose `exportLibrary.db` holds the cue
+with `colorTableIndex` 0, the CDJ-3000 drew the EXT's RGB; with a non-zero
+index it drew that index and ignored the EXT. RBXport keeps its cue rows at
+0 and writes the RGB from RBXport's HOT CUE color (`HotCueColourType` in
+`rbl-anlz`), which follows rekordbox's unless changed in RBXport. In
+COLORFUL it writes what it wrote before (COLORFUL's colours for every slot),
+so those files are unchanged. [ASSUME] Slots past B and
+the COLD tables follow rekordbox's on-screen tables; only A and B in CDJ were
+exported by rekordbox.
+
+Over LINK the same choice applies with one difference: CDJ sends an uncoloured
+hot cue index 21's RGB (`00FF00`), not 22's [OBS static, rekordbox 7.2.19 and
+7.3.0, `UiProDJLink::ReceiveGetHotCueEvent`].
+
 A complete 88-byte PCP2 example: hot cue A at 83,032 ms, no loop or comment,
 color code 46 (RGB `FF005C`):
 
@@ -751,10 +835,12 @@ its 12-byte common framing. Integers are big-endian.
 
 | Offset | Type | Value or meaning |
 |---|---|---|
-| `0x0c` | u32 | Entry size, 24 |
+| `0x0c` | u16 | Format version, 0 or 1 |
+| `0x0e` | u16 | Entry size, normally 24 |
 | `0x10` | u16 | Phrase count `n` |
 | `0x12` | u16 | Mood: 1 high, 2 mid, 3 low |
-| `0x14` | 6 bytes | Unknown; preserve |
+| `0x14` | u32 | Reserved; preserve |
+| `0x18` | u16 | Reserved; must be zero after decoding |
 | `0x1a` | u16 | End beat |
 | `0x1c` | 2 bytes | Unknown; preserve |
 | `0x1e` | u8 | Lighting bank |
@@ -771,7 +857,7 @@ Within each 24-byte phrase entry:
 | `0x07`, `0x09`, `0x13` | u8 each | High-mood variants k1, k2, k3 |
 | `0x0b` | u8 | Additional-beat variant |
 | `0x0c`, `0x0e`, `0x10` | u16 each | Internal lighting beat hints |
-| `0x15` | u8 | Nonzero for a fill-in |
+| `0x14` | u16 | Nonzero for a fill-in |
 | `0x16` | u16 | Fill-in start beat |
 
 Preserve all unspecified bytes. The 19-byte mask base is:
@@ -781,13 +867,29 @@ CB E1 EE FA E5 EE AD EE E9 D2 E9 EB E1 E9 F3 E8 E9 F4 E1
 ```
 
 For each byte at section offset `0x12 + i`, XOR with
-`(base[i % 19] + (n & 0xff)) & 0xff`. XOR is its own inverse.
-A plaintext mood is 1, 2 or 3. Masked and plaintext source sections both
+`(base[(i + version) % 19] + (n & 0xff)) & 0xff`. XOR is its own inverse.
+Use the reserved word at `0x18` to detect masking, then require it to decode
+to zero and require a valid mood. Masked and plaintext source sections both
 exist; distinguish them before applying the transform to avoid masking an
 already masked section twice.
 
+Splitting a phrase clears the first half's fill-in. The second half retains
+it only when its start beat is not before the new phrase start; otherwise
+both the fill flag and start beat are cleared. Unknown entry fields remain
+unchanged.
+
 `PWV6` and `PWV7` are three-band waveforms. `PSSI` carries phrase data for
 Lighting; `PVDI` is rekordbox metadata.
+
+The `PVDI` header uses four big-endian 16-bit fields: version, frame
+numerator, frame denominator and point size, followed by a 32-bit point
+count. The vocal reader handles the USB-masked flag
+`0x8000` in the version field, with one-byte points at 1024/22050 seconds. Other
+version bits are preserved and do not select a different transform. Plain points are
+borrowed; masked points decode into a separate buffer, preserving the
+original section for export and backup. Unsupported framing yields no
+vocal strip rather than exposing encoded bytes as intensity.
+
 
 ## 8. Artwork
 
@@ -796,11 +898,23 @@ image**, twenty images to a five-digit folder.
 
 - `a<id>.jpg` is the library's 80×80 `artwork_s.jpg`, byte for byte
 - `a<id>_m.jpg` is its 240×240 `artwork_m.jpg`
-- each `b` file is the same bytes as its `a`
+- each `b` file is the same bytes as its `a`, on the 2026-09-18 reference
+  stick and for every cover rbxport numbers; not on every stick rekordbox
+  writes (below)
 
 Verified by md5 against `share/PIONEER/Artwork` over 61 images. The
 `export.pdb` artwork row names only the small `a` file and the player is
 assumed to derive the other three names — marked `[ASSUME]`.
+
+A cover carried from the stick names a stick image such as `b<id>.jpg`, its
+small size. A name of the four it lacks is written from the stick's own
+files: a medium name from the `_m` file of the image the track names
+(`b<id>_m.jpg`, the same letter only, since the `a` and `b` files of one
+id need not be the same picture), and from the small image only when the
+stick has no such file, or it is a link or cannot be opened [OBS
+2026-12-19, the files of one stick rekordbox 7.2.14 wrote, read from a file
+copy: 240×240 `_m` files beside 80×80 small ones, and the `a` and `b` files
+of one id often two pictures].
 
 Over LINK a player is served the **medium** file, not the full one. Sending
 the full file left much of a CDJ-3000's list without art; rekordbox 7.2.11's
@@ -840,8 +954,8 @@ carry the DJ's settings under the device root. Players can modify them.
 
 ## 10. Sync records
 
-`playlists3.sync` and `playlists3Plus.sync`, identical bytes, UTF-8 XML with
-**CRLF** and a blank line after the declaration:
+The pre-7.3 capture had identical `playlists3.sync` and `playlists3Plus.sync`
+files. They used UTF-8 XML with **CRLF** and a blank line after the declaration.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -853,6 +967,21 @@ carry the DJ's settings under the device root. Players can modify them.
   </Playlists>
 </Sync>
 ```
+
+**[OBS, static]** In rekordbox 7.3.0.0379 for arm64, the selected device's
+`isDeviceLibraryPlus` result selects the filename in `getDeviceSettingPath`
+at `0x101000ef0`. The path tries `PIONEER/rekordbox` first and then
+`.PIONEER/rekordbox`. The UI opens the file for the selected format, if
+present, at `0x1010033b8`. The settings update can write that format and
+then call `DeviceSyncSetting::writeLegacy` for a Plus device at
+`0x101002120`. The Plus-capable writer at `0x100ff5d1c` includes
+`orgDBID` when its corresponding field is nonzero. The binary SHA-256
+starts with `c5e06a0b2b253263`. The disassembly is retained locally in
+`rekordbox-export/static-sync-records/` alongside the parity audit.
+The two sync records in the audit's working copy match the
+pre-migration records byte for byte. **[UNKNOWN]** Which values and device
+playlist IDs appear after a real 7.3 Sync Manager update and a second
+unchanged reconnect.
 
 `DBID` is the library's `djmdProperty.DBID`. A node's `Id` is
 `djmdPlaylist.ID` in **upper-case hex**, 0 for the root. `Attribute` is 0 for
@@ -1011,11 +1140,11 @@ the pad recalls the saved cue.
 
 ## 13. Still unknown
 
-- The derivation of `myTagMasterDBID` (rekordbox wrote `1744129535`), and a
+- Whether the reference library's `myTagMasterDBID` (`1744129535`) is its
+  cloud database id, as the static derivation (#640) predicts, and a
   hardware check that a player lists My Tags from rbxport's `exportExt.pdb`
   type-4 rows (which match a rekordbox 7 export's byte for byte).
-- `PWV4` header bytes 1–2, the third header word of `PWV3`/`PWV5`, and the
-  `PQT2` payload derivation.
+- The third header word of `PWV3`/`PWV5`, and the `PQT2` payload derivation.
 - Remaining reader/UI cue display-color measurements; the export palette
   is captured separately and is no longer an export blocker.
 - `DEVSETTING.DAT` body bytes 14–16, which rekordbox sets after editing its
@@ -1084,7 +1213,9 @@ that canonicalises outside the volume.
 
 **Formats.** Compatible MP3 and integer-PCM WAV/AIFF at 44.1 or 48 kHz are
 copied as-is. With Maximum CDJ compatibility on, anything else is converted
-to 16-bit 44.1 kHz stereo WAV/AIFF or 320 kbps CBR MP3 and renamed
+to stereo WAV/AIFF or 320 kbps CBR MP3 (WAV/AIFF keep the source's 16- or
+24-bit depth and 44.1 or 48 kHz rate; a depth above 24 bits becomes 24 and a rate
+above 48 kHz becomes 48 kHz) and renamed
 `{stem}-rbx-cdj-{export_id}.{ext}`. A duplicate produced
 *by* conversion is a `Conflict`, not a silent overwrite. Surround audio is
 refused rather than downmixed; WAV or AIFF past its 32-bit container limit is refused.
@@ -1132,18 +1263,26 @@ specified below. Exported file type always describes the destination audio.
 | BitDepth | u16 `0x52` | `bitDepth` |
 | DJPlayCount | u16 `0x4e` (clamped to 65,535) | `djPlayCount` |
 | Analysed | No corresponding mapping here | `analysedBits = Analysed & ~64` |
+| ContentLink | u32 `0x04` | `contentLink`, both `ContentLink & 0xc1600 \| 0x100` |
 | HotCueAutoLoad equals lowercase `on` | Slot 7 `ON`, otherwise empty | `isHotCueAutoLoadOn` 1 or 0 |
 | DateCreated | Separate date-added slot is retained | `dateCreated` |
 | ISRC | String slot 0 | `isrc` |
 | Final filename extension | u16 `0x5a` | `fileType` |
 
+A track the stick keeps is read back from `exportLibrary.db` before the
+rewrite. A negative `analysedBits` there, as on users' sticks (-23 in #545
+and #583), is read as its low byte (`0xE9`) rather than stopping the
+sync; the byte is the same one `export.pdb` holds at `0x56`. Whether
+rekordbox writes such values signed, and what it writes them back as, is
+[UNKNOWN].
+
 | OneLibrary cue column | Value |
 |---|---|
 | `content_id` | Exported content ID |
-| `kind` | Source kind, including the gap at 4 |
+| `kind` | Source kind; 4 is the Active Loop [ASSUME: rekordbox's own OneLibrary reader, `DevSqliteDBController::set_cueInfo` @0x1006f8c38, keeps kind 4 and does not read `isActiveLoop`] |
 | `colorTableIndex` | Source extended color code |
 | `cueComment` | Source comment |
-| `isActiveLoop` | Boolean source active-loop state |
+| `isActiveLoop` | Boolean source active-loop state: source `Kind` 4, or `ActiveLoop != 0` |
 | `beatLoopNumerator`, `beatLoopDenominator` | High/low 16 bits of source BeatLoopSize |
 | `inUsec`, `outUsec` | Start/end milliseconds × 1,000; absent end is −1 |
 | `in150FramePerSec`, `out150FramePerSec` | Integer floor(milliseconds × 150 / 1,000); absent end is −1 |
@@ -1153,8 +1292,34 @@ specified below. Exported file type always describes the destination audio.
 
 Leave the uncharacterized type-5 table empty.
 
-Use the library `DBID`, and the same number must appear in
-`exportLibrary.db`'s `property.myTagMasterDBID`.
+Use the library's cloud database id when it has one (the `ID` of its live
+`djmdCloudProperty` row whose `Reserved1` is `SyncService`), otherwise its
+`DBID` plus one (a 32-bit add), and put the same number in
+`exportLibrary.db`'s `property.myTagMasterDBID`. That is what rekordbox
+7.2.19's `DatabaseMediator::syncMyTagLocal` (`0x100c529c4`) writes. Its
+`syncMyTag` (`0x100c520ec`) takes a stick holding the plain `DBID` as one
+rekordbox 6 tagged and says "You have to resync My Tag after starting
+rekordbox 6." (#640; static analysis of the arm64 build).
+
+#### My Tag positions
+
+Write `myTag.sequenceNo` consecutively from zero within each sibling group:
+the root categories form one group, and each category's tags form another.
+[OBS: report #893] rekordbox 7.2.19 on Windows renumbered an RBXport 1.10.0
+one-based export on open, causing the following sync to report a false tag
+conflict. The regression coverage uses synthetic libraries and temporary
+destinations; it does not establish a new physical-device result.
+
+Keep library siblings in source order. Device-only tags stay after the
+library sibling they followed on the stick, preserving the order of each
+device-only run, including tags before the first library sibling. Merge by
+these relationships before assigning positions: combining the two sets of
+numeric positions can create ties and reorder an interleaved device tag.
+
+Accept a uniform zero-based/one-based shift of otherwise unchanged sibling
+definitions during conflict checking. Renames, moves, reorders and assignment
+changes retain their conflict checks. Layout receipt version 3 rebuilds older
+databases on the next sync while reusing unchanged audio.
 
 #### OneLibrary publication
 
@@ -1235,6 +1400,20 @@ If different audio paths collide on the hash,
 suffix the audio filename and
 recompute, including checks against retained analysis directories.
 
+rekordbox resolves the same collision differently: it keeps the path and
+writes the second track's analysis as `ANLZ0001.*` in the same directory.
+A player tries `ANLZ0000` to `ANLZ0010` there and takes the file whose
+`PPTH` names the track. A retained device-only track keeps that slot, and
+its slot file is never overwritten with `ANLZ0000` (#599, #616). It holds
+only that slot: a selected track whose path hashes to the same directory
+still gets `ANLZ0000` there and keeps its path, instead of being renamed
+and copied again.
+
+A retained device-only track also keeps its audio path. When a selected
+track lays out on that path, the selected track gets the suffix. rekordbox
+likewise never replaces a file that is already at a track's device path
+(`DatabaseMediator::calc_device_file_path`).
+
 #### Analysis export transformation
 
 Every exported companion's `PPTH` is rewritten to the final leading-slash
@@ -1259,7 +1438,8 @@ BPM is clamped to 40.00–499.00 and grid arithmetic rounds ties to even.
 #### PQT2 preservation
 
 Preserve PQT2 only when a checksum over the old times, beat numbers, tempos,
-endpoints and offset all still agree; otherwise it is written empty.
+endpoints and offset all still agree; otherwise it is written empty. The
+first-bar word (see `PQTZ` above) is kept either way.
 
 #### Source cue export
 
@@ -1295,10 +1475,15 @@ both extended lists. Entries within each list preserve descending source
 
 Source `OutMsec` below zero or outside u32 means no loop. `BeatLoopSize`
 contains the numerator in its high 16 bits and denominator in its low 16.
-For memory cues, source `Color` is a u8 except 255; invalid/255 becomes 0.
-Source `ColorTableIndex` supplies the extended color code. `ActiveLoop != 0`
-sets the active flag. Source cue kinds map to slots by subtracting one for
-kinds 5–17; memory and A–C keep their kind as the slot number.
+For memory cues, source `Color` 0–7 becomes exported `PCP2` color row 1–8
+(`Color + 1`). No Color (-1 or 255) and unsupported values become row 0.
+Source `ColorTableIndex` supplies the extended color code. Source `Kind` 4
+is the memory loop set as the track's Active Loop: it goes in the memory list
+with slot 0 and the active flag, as rekordbox 7.2.19's
+`DatabaseMediator::getExportCue` (@0x1009bc884) files it, and takes the
+memory `Color`. `ActiveLoop != 0` also sets the active flag. Other source cue
+kinds map to slots by subtracting one for kinds 5–17; memory and A–C keep
+their kind as the slot number.
 
 #### Unknown cue color codes
 
@@ -1405,8 +1590,19 @@ Recovery completes an interrupted run before anything else reads the
 stick; a missing image is an error, never an instruction to delete data.
 Obsolete files are removed only *after* the commit, and only if not retained.
 
+A metadata change can relocate unchanged audio while another track takes its
+old path. Before commit intent, publication materializes only these overlapping
+relocations as staged images, preserving both the original and replacement.
+Disjoint relocations still use same-volume renames without copying audio.
+The exceptional copy checks remaining space using the filesystem's allocation
+unit plus directory/companion overhead before writing, and reports its copied
+bytes. The earlier space preview is approximate; insufficient remaining space
+or a copy failure leaves the published generation intact and starts no journal.
+Interrupted publication and rollback then use the ordinary retained images.
+
 Every track write re-checks the volume's dev/ino to catch the stick being
-swapped, and `ENXIO`/`ENODEV`/`EIO` become `DeviceGone`.
+swapped, and `ENXIO`/`ENODEV`/`EIO` (on Windows `ERROR_NOT_READY`,
+`ERROR_DEV_NOT_EXIST` or `ERROR_DEVICE_NOT_CONNECTED`) become `DeviceGone`.
 
 #### Ejecting after publication
 
@@ -1702,3 +1898,9 @@ CREATE TABLE sort(sort_id integer primary key, menuItem_id integer, sequenceNo i
 Menu names above must be wrapped in U+FFFA and U+FFFB before insertion.
 Color IDs 1–8 use Pink, Red, Orange, Yellow, Green, Aqua, Blue and Purple.
 Existing device category, sort and color settings override these defaults.
+
+The captured table above includes its owner's Comments sub-column selection.
+Fresh exports clear `isSelectedAsSubColumn` in every row (and bit 1 of the
+Device Library sort flags), so Column starts as **Not Specified**. An explicit
+DJ System default or an existing device choice, including Comments, is retained
+in both libraries.

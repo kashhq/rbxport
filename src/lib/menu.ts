@@ -16,8 +16,8 @@ export type MenuAction =
   | "import-itunes"
   | "export-xml"
   | "missing"
+  | "duplicates"
   | "info"
-  | "analyze-track"
   | "locate-loaded"
   // A Track or Playlist menu item that runs a list's or the tree's command
   // (`menuBar.ts`).
@@ -47,11 +47,11 @@ const COMMANDS: Record<string, MenuCommand> = {
   // Listing missing files reads; the manager's own buttons are what write,
   // and they are greyed while the library is read-only.
   missing: { action: "missing", writes: false },
+  // Likewise the Duplicated File Manager: listing reads, and its Merge is
+  // greyed while the library is read-only [OBS rekordbox 0x200c, File ›
+  // Display All Duplicated Files, after Display All Missing Files].
+  duplicates: { action: "duplicates", writes: false },
   info: { action: "info", writes: false },
-  // Track › Analyze Track, rekordbox's 4000: the selected tracks go to the
-  // analyser. It writes, but the command refuses a read-only library itself,
-  // in the words its key gets, so the menu does not refuse it first.
-  "analyze-track": { action: "analyze-track", writes: false },
   // Track › Locate track loaded on deck, rekordbox's b139 (command + L).
   "locate-loaded": { action: "locate-loaded", writes: false },
   sub: { action: "sub", writes: false },

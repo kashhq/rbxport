@@ -318,9 +318,16 @@ test("About groups version and update controls", async ({ page }) => {
   const auto = dialog.getByRole("switch", { name: "Download updates" });
   await expect(auto).toBeChecked();
   await expect(dialog.getByRole("combobox", { name: "Update frequency" })).toHaveValue("start");
+  const channel = dialog.getByRole("combobox", { name: "Update channel" });
+  await expect(channel).toHaveValue("stable");
+  await channel.selectOption("nightly");
+  await expect(channel).toHaveValue("nightly");
+  await expect(dialog.getByText("Nightly builds are newer but less tested.")).toBeVisible();
   await auto.click();
   await expect(auto).not.toBeChecked();
   await expect(dialog.getByRole("combobox", { name: "Update frequency" })).toBeDisabled();
+  // A manual check still uses the channel with automatic checks off.
+  await expect(channel).toBeEnabled();
   await expect(dialog.getByRole("button", { name: "Check for updates" })).toBeEnabled();
 
   const advancedItem = dialog.locator("li").filter({ has: page.getByRole("tab", { name: "Advanced", exact: true }) });
@@ -342,12 +349,12 @@ test("the player's ≡ opens rekordbox's own menu, and its choices are the View 
     "Active Loop Playback", "Click on the waveform for PLAY and CUE",
   ]);
   // Export Track lists the mock's sticks; Export Loop As WAV waits for a
-  // loop; Active Loop Playback is greyed for good (its column's "on" value
-  // has never been seen).
+  // loop; Active Loop Playback controls the saved Kind-4 memory loop.
   await expect(menu.getByRole("menuitem", { name: "Export Track" })).toBeEnabled();
-  for (const greyed of ["Export Loop As WAV", "Active Loop Playback"]) {
+  for (const greyed of ["Export Loop As WAV"]) {
     await expect(menu.getByRole("menuitem", { name: greyed })).toBeDisabled();
   }
+  await expect(menu.getByRole("menuitem", { name: "Active Loop Playback" })).toBeEnabled();
   // Analysis writes to the library, which the mock holds read-only here.
   await expect(menu.getByRole("menuitem", { name: "Analyze Track" })).toBeDisabled();
 
@@ -532,4 +539,101 @@ test("Browse › FontSize and Line Space apply to the playlist tree", async ({ p
   const base = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--f-size-ui-base")) || 0);
   expect(height).toBe(33);
   if (base) expect(size).toBeCloseTo(base * 1.3, 1);
+});
+
+test("Browse › Line Space sizes the tree and the track list independently", async ({ page }) => {
+  await open(page);
+  const heightOf = (role: "treeitem" | "row") => () =>
+    page.locator(role === "row" ? "[role=row][aria-selected]" : "[role=treeitem]").first()
+      .evaluate((el) => parseFloat(getComputedStyle(el).height));
+  const tree = heightOf("treeitem");
+  const list = heightOf("row");
+  const treeDefault = await tree();
+  const listDefault = await list();
+
+  const browse = (await prefs(page)).getByRole("region", { name: "Browse", exact: true });
+  await browse.getByRole("slider", { name: "Line Space (Tree View)" }).press("End");
+  await expect.poll(tree).toBeGreaterThan(treeDefault);
+  expect(await list()).toBe(listDefault);
+  const treeLarge = await tree();
+
+  await browse.getByRole("slider", { name: "Line Space (Track List)" }).press("Home");
+  await expect.poll(list).toBeLessThan(listDefault);
+  expect(await tree()).toBe(treeLarge);
+  const listSmall = await list();
+
+  await page.reload();
+  await expect.poll(tree).toBe(treeLarge);
+  await expect.poll(list).toBe(listSmall);
+});
+
+test("Browse › Sidebar Icon Size resizes the rail immediately and persists", async ({ page }) => {
+  await open(page);
+  const rail = page.getByRole("tablist", { name: "Library sources" });
+  const playlists = rail.getByRole("tab", { name: "Playlists" });
+  const icon = playlists.locator("svg");
+  const label = playlists.getByText("Playlists", { exact: true });
+  await expect(icon).toHaveCSS("width", "16px");
+  await expect(label).toBeVisible();
+  const railWidth = () => rail.evaluate((el) => el.getBoundingClientRect().width);
+  const defaultWidth = await railWidth();
+
+  const dialog = await prefs(page);
+  const size = dialog.getByRole("region", { name: "Browse", exact: true })
+    .getByRole("slider", { name: "Sidebar Icon Size" });
+  await size.press("Home");
+  await expect(icon).toHaveCSS("width", "12px");
+  await expect(label).toBeHidden();
+  await expect.poll(railWidth).toBeLessThan(defaultWidth);
+  const compactWidth = await railWidth();
+  await size.press("ArrowRight");
+  await expect(icon).toHaveCSS("width", "16px");
+  await expect(label).toBeVisible();
+  await size.press("ArrowRight");
+  await expect(icon).toHaveCSS("width", "20px");
+  await size.press("ArrowRight");
+  await expect(icon).toHaveCSS("width", "24px");
+  await size.press("End");
+  await expect(icon).toHaveCSS("width", "32px");
+  await expect.poll(railWidth).toBeGreaterThan(defaultWidth);
+
+  await size.press("Home");
+  await page.reload();
+  await expect(icon).toHaveCSS("width", "12px");
+  await expect(label).toBeHidden();
+  await expect.poll(railWidth).toBe(compactWidth);
+});
+
+test("Advanced › Browse › Color renames a track colour everywhere, and a Color cell's right-click opens it", async ({ page }) => {
+  await open(page, "?writable=1");
+  await page.getByRole("columnheader", { name: "Track Title" }).click({ button: "right" });
+  await page.getByRole("menu", { name: "Columns" })
+    .getByRole("menuitemcheckbox", { name: "Color", exact: true }).click();
+  const values = page.locator('[role="gridcell"][data-col="color"]');
+  await expect(values.filter({ hasText: /^Aqua$/ }).first()).toBeVisible();
+
+  const dialog = await prefs(page);
+  await dialog.getByRole("tab", { name: "Advanced", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Browse" }).click();
+  const aqua = dialog.getByRole("textbox", { name: "Color 6" });
+  await expect(aqua).toHaveValue("Aqua");
+  await aqua.fill("Opener");
+  await aqua.press("Enter");
+  await dialog.getByRole("button", { name: "Close" }).click();
+
+  await expect(values.filter({ hasText: /^Opener$/ }).first()).toBeVisible();
+  await expect(values.filter({ hasText: /^Aqua$/ })).toHaveCount(0);
+  // The filter bar names it the same way.
+  await page.getByTestId("filter-toggle").click();
+  await expect(page.getByTestId("track-filter").getByRole("option", { name: "Opener" })).toBeVisible();
+
+  const opener = values.filter({ hasText: /^Opener$/ }).first();
+  // Scrolled to first: a scroll that lands after the menu opens closes it,
+  // as it closes every menu here.
+  await opener.scrollIntoViewIfNeeded();
+  await expect.poll(() => opener.evaluate((cell) => new Promise((done) => requestAnimationFrame(() => done(cell.isConnected))))).toBe(true);
+  await opener.click({ button: "right" });
+  await page.getByRole("menu", { name: "Color" }).getByRole("menuitem", { name: "Rename Opener…" }).click();
+  const again = page.getByRole("dialog", { name: "Preferences" });
+  await expect(again.getByRole("textbox", { name: "Color 6" })).toHaveValue("Opener");
 });
