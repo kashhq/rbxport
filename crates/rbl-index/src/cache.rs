@@ -23,6 +23,7 @@
 //! against what is actually left in the buffer before anything is reserved,
 //! and any inconsistency returns `None`.
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::strings::{Interner, StrColumn};
@@ -57,7 +58,14 @@ use crate::{Cue, Cues, Library, Playlists, Row, TagCategory};
 /// is gone, and stores each such track's path columns so a start served from
 /// the snapshot looks for the file again (issue #340): format 14 kept the
 /// gone `OrgFolderPath`, and nothing in the snapshot could tell it had gone.
-pub const FORMAT: u32 = 15;
+/// 16 stores each memory cue's own colour (`djmdCue.Color`), which the
+/// browser's row preview draws (issue #533).
+/// 17 stores each My Tag's id beside its name, which the track filter's tag
+/// columns match tracks by (issue #779).
+/// 18 keeps the Analysis Lock bit (0x80) in the analysed column, which the
+/// browser's lock icon reads (issue #1192).
+/// 19 keeps sparse other-device and local download flags for missing-file scans.
+pub const FORMAT: u32 = 19;
 
 const MAGIC: &[u8; 4] = b"RBLX";
 
@@ -140,48 +148,75 @@ fn stamp(path: &Path) -> Option<(u64, i64)> {
 
 // ------------------------------------------------------------------ writing
 
-#[derive(Default)]
-struct Writer(Vec<u8>);
+// Batch scalar fields for CRC and I/O. Large string arenas bypass the
+// buffer entirely, so saving never needs a second snapshot-sized allocation.
+const CHUNK: usize = 64 * 1024;
 
-impl Writer {
+struct Writer<'a> {
+    buffer: Vec<u8>,
+    crc: crc32fast::Hasher,
+    emit: &'a mut dyn FnMut(&[u8]),
+}
+
+impl Writer<'_> {
+    fn flush(&mut self) {
+        if !self.buffer.is_empty() {
+            self.crc.update(&self.buffer);
+            (self.emit)(&self.buffer);
+            self.buffer.clear();
+        }
+    }
+
+    fn raw(&mut self, data: &[u8]) {
+        if data.len() > CHUNK - self.buffer.len() {
+            self.flush();
+        }
+        if data.len() >= CHUNK {
+            self.crc.update(data);
+            (self.emit)(data);
+        } else {
+            self.buffer.extend_from_slice(data);
+        }
+    }
+
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.raw(&v.to_le_bytes());
     }
     fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.raw(&v.to_le_bytes());
     }
     fn i64(&mut self, v: i64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.raw(&v.to_le_bytes());
     }
     fn bytes(&mut self, v: &[u8]) {
         self.u64(v.len() as u64);
-        self.0.extend_from_slice(v);
+        self.raw(v);
     }
     fn u64s(&mut self, v: &[u64]) {
         self.u64(v.len() as u64);
         for &x in v {
-            self.0.extend_from_slice(&x.to_le_bytes());
+            self.raw(&x.to_le_bytes());
         }
     }
     fn u32s(&mut self, v: &[u32]) {
         self.u64(v.len() as u64);
         for &x in v {
-            self.0.extend_from_slice(&x.to_le_bytes());
+            self.raw(&x.to_le_bytes());
         }
     }
     fn u16s(&mut self, v: &[u16]) {
         self.u64(v.len() as u64);
         for &x in v {
-            self.0.extend_from_slice(&x.to_le_bytes());
+            self.raw(&x.to_le_bytes());
         }
     }
     fn strings(&mut self, column: &StrColumn) {
         let (bytes, spans) = column.raw();
         self.bytes(bytes);
         self.u64(spans.len() as u64);
-        for &(start, len) in spans {
-            self.0.extend_from_slice(&start.to_le_bytes());
-            self.0.extend_from_slice(&len.to_le_bytes());
+        for (start, len) in spans {
+            self.raw(&start.to_le_bytes());
+            self.raw(&len.to_le_bytes());
         }
     }
     fn interner(&mut self, interner: &Interner) {
@@ -193,10 +228,16 @@ impl Writer {
 
 /// Serialises a loaded library.
 #[must_use]
-#[allow(clippy::too_many_lines, reason = "one column after another; splitting it would only hide the order")]
 pub fn encode(library: &Library, fingerprint: Fingerprint) -> Vec<u8> {
-    let mut w = Writer::default();
-    w.0.extend_from_slice(MAGIC);
+    let mut bytes = Vec::new();
+    stream(library, fingerprint, &mut |chunk| bytes.extend_from_slice(chunk));
+    bytes
+}
+
+#[allow(clippy::too_many_lines, reason = "one column after another; splitting it would only hide the order")]
+fn stream(library: &Library, fingerprint: Fingerprint, emit: &mut dyn FnMut(&[u8])) {
+    let mut w = Writer { buffer: Vec::with_capacity(CHUNK), crc: crc32fast::Hasher::new(), emit };
+    w.raw(MAGIC);
     w.u32(fingerprint.format);
     w.u64(fingerprint.db_len);
     w.i64(fingerprint.db_modified_ns);
@@ -273,6 +314,9 @@ pub fn encode(library: &Library, fingerprint: Fingerprint) -> Vec<u8> {
             column.push(tag);
         }
         w.strings(&column);
+        // Format 17: the tags' ids, as `u32` bit patterns.
+        let ids: Vec<u32> = category.ids.iter().map(|&id| id.cast_unsigned()).collect();
+        w.u32s(&ids);
     }
 
     // Format 3: cues, as five columns rather than a struct per cue, so a
@@ -290,10 +334,13 @@ pub fn encode(library: &Library, fingerprint: Fingerprint) -> Vec<u8> {
         w.u32(cue.out_ms);
     }
     for cue in cues {
-        w.0.push(cue.kind);
+        w.raw(&[cue.kind]);
     }
     for cue in cues {
-        w.0.push(cue.colour);
+        w.raw(&[cue.colour]);
+    }
+    for cue in cues {
+        w.raw(&[cue.memory_colour.unwrap_or(u8::MAX)]);
     }
     w.u32s(index);
     drop(table);
@@ -332,8 +379,10 @@ pub fn encode(library: &Library, fingerprint: Fingerprint) -> Vec<u8> {
     }
     w.u64s(&cloud.iter().map(|(_, p)| p.content_link.cast_unsigned()).collect::<Vec<_>>());
     w.u64s(&cloud.iter().map(|(_, p)| p.service_id.cast_unsigned()).collect::<Vec<_>>());
-    w.u32(crc32fast::hash(&w.0));
-    w.0
+    w.u32s(&library.other_device);
+    w.u32s(&library.downloaded_here);
+    w.flush();
+    (w.emit)(&w.crc.finalize().to_le_bytes());
 }
 
 // ------------------------------------------------------------------ reading
@@ -397,11 +446,21 @@ impl<'a> Reader<'a> {
     fn strings(&mut self) -> Option<StrColumn> {
         let bytes = self.bytes()?;
         let n = self.count(8)?;
-        let mut spans = Vec::with_capacity(n);
+        // Each row starts where the previous row ended. Reject damaged
+        // snapshots before discarding the redundant start offsets.
+        let mut ends = Vec::with_capacity(n);
+        let mut end = 0_u32;
         for _ in 0..n {
-            spans.push((self.u32()?, self.u32()?));
+            if self.u32()? != end {
+                return None;
+            }
+            end = end.checked_add(self.u32()?)?;
+            ends.push(end);
         }
-        Some(StrColumn::from_raw(bytes, spans))
+        if end as usize != bytes.len() {
+            return None;
+        }
+        Some(StrColumn::from_raw(bytes, ends))
     }
     fn interner(&mut self) -> Option<Interner> {
         Some(Interner::from_parts(self.strings()?, self.strings()?))
@@ -491,9 +550,14 @@ pub fn decode(data: &[u8], want: Fingerprint) -> Option<Library> {
         if column.is_empty() {
             return None;
         }
+        let ids = r.u32s()?;
+        if ids.len() != column.len() - 1 {
+            return None;
+        }
         my_tags.push(TagCategory {
             name: column.get(0).to_owned(),
             tags: (1..column.len()).map(|i| column.get(i).to_owned()).collect(),
+            ids: ids.into_iter().map(u32::cast_signed).collect(),
         });
     }
 
@@ -515,6 +579,9 @@ pub fn decode(data: &[u8], want: Fingerprint) -> Option<Library> {
     }
     for cue in &mut cues {
         cue.colour = *r.take(1)?.first()?;
+    }
+    for cue in &mut cues {
+        cue.memory_colour = r.take(1)?.first().copied().filter(|value| *value <= 7);
     }
     let cue_index = r.u32s()?;
 
@@ -584,9 +651,15 @@ pub fn decode(data: &[u8], want: Fingerprint) -> Option<Library> {
     let cloud_rows = r.u32s()?;
     let (folder, org, device) = (r.strings()?, r.strings()?, r.strings()?);
     let (links, services) = (r.u64s()?, r.u64s()?);
+    lib.other_device = r.u32s()?;
+    lib.downloaded_here = r.u32s()?;
+    for rows in [&cloud_rows, &lib.other_device, &lib.downloaded_here] {
+        if rows.last().is_some_and(|&row| row as usize >= count) || rows.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return None;
+        }
+    }
     let n = cloud_rows.len();
     if [folder.len(), org.len(), device.len(), links.len(), services.len()] != [n; 5]
-        || cloud_rows.iter().any(|&row| row as usize >= count)
     {
         return None;
     }
@@ -651,7 +724,15 @@ pub fn save(path: &Path, library: &Library, fingerprint: Fingerprint) -> std::io
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    rbl_core::durable::write(path, &encode(library, fingerprint))
+    rbl_core::durable::write_with(path, |file| {
+        let mut result = Ok(());
+        stream(library, fingerprint, &mut |chunk| {
+            if result.is_ok() {
+                result = file.write_all(chunk);
+            }
+        });
+        result
+    })
 }
 
 /// Reads a snapshot, if there is a matching one.
@@ -661,7 +742,7 @@ pub fn load(path: &Path, fingerprint: Fingerprint) -> Option<Library> {
 }
 
 /// One list tree — the playlists or the histories — in the snapshot.
-fn write_lists(w: &mut Writer, lists: &Playlists) {
+fn write_lists(w: &mut Writer<'_>, lists: &Playlists) {
     w.u64s(&lists.ids);
     w.strings(&lists.names);
     w.u32s(&lists.parent);

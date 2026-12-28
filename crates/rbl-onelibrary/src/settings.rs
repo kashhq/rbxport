@@ -23,8 +23,9 @@
 //!   `category` table against `djmdCategory` would settle it.
 //! - No `sort` row has `isSelectedAsSubColumn = 1` on that stick, and the
 //!   Column tab shows "Not Specified", which is consistent. The reference
-//!   stick `build.rs` was transcribed from has it set on `COMMENTS`, so the
-//!   column is the flag; what rekordbox lists as choices is `[ASSUME]` the
+//!   stick `build.rs` was transcribed from has it set on `COMMENTS`. That
+//!   personal selection is cleared for fresh-device defaults. The column
+//!   is the flag; what rekordbox lists as choices is `[ASSUME]` the
 //!   sort options, since that is the table the flag lives in.
 //! - `property.backGroundColorType` is "Background Color : `OneLibrary`"
 //!   [OBS rekordbox 7.2.14, 2026-10-08]. It was 0 while the menu showed
@@ -64,6 +65,17 @@ pub struct ColorName {
     pub name: String,
 }
 
+/// The two columns rekordbox 7.3 adds to `property` (`appName`,
+/// `appVersion`). A stick that has them carries this value, whose presence
+/// records the extended layout; the values are the stick's own and may be NULL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyMetadata73 {
+    /// `property.appName`.
+    pub app_name: Option<String>,
+    /// `property.appVersion`.
+    pub app_version: Option<String>,
+}
+
 /// Everything the device tabs read from `exportLibrary.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickSettings {
@@ -80,10 +92,13 @@ pub struct StickSettings {
     pub sub_column: Option<i64>,
     /// The eight colour comments in `color_id` order.
     pub colors: Vec<ColorName>,
+    /// The rekordbox 7.3 `property` columns, when the stick has that layout.
+    /// `None` for the canonical six-column layout and for fresh databases.
+    pub property_7_3: Option<PropertyMetadata73>,
 }
 
 impl Default for StickSettings {
-    /// The reference stick's rows, which is what a fresh export writes.
+    /// The reference browse rows, with no sub-column selected on a fresh export.
     fn default() -> Self {
         let name_of = |menu_item: i64| {
             reference::MENU_ITEMS
@@ -126,6 +141,7 @@ impl Default for StickSettings {
                     name: (*name).to_owned(),
                 })
                 .collect(),
+            property_7_3: None,
         }
     }
 }
@@ -147,7 +163,8 @@ impl StickSettings {
         Self::read_from(&conn)
     }
 
-    fn read_from(conn: &Connection) -> Result<Self> {
+    /// Reads settings from the caller's current SQLite snapshot.
+    pub fn read_from(conn: &Connection) -> Result<Self> {
         let (device_name, background_color_type): (String, i64) = conn
             .query_row(
                 "SELECT COALESCE(deviceName, ''), COALESCE(backGroundColorType, 0)
@@ -198,7 +215,20 @@ impl StickSettings {
             .filter_map(std::result::Result::ok)
             .collect();
 
-        Ok(Self { device_name, background_color_type, categories, sorts, sub_column, colors })
+        let property_7_3 = if crate::property_layout(conn)? == crate::PropertyLayout::Extended {
+            let (app_name, app_version) = conn
+                .query_row(
+                    "SELECT CAST(appName AS TEXT), CAST(appVersion AS TEXT) FROM property LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_default();
+            Some(PropertyMetadata73 { app_name, app_version })
+        } else {
+            None
+        };
+
+        Ok(Self { device_name, background_color_type, categories, sorts, sub_column, colors, property_7_3 })
     }
 
     /// Updates the rows in place, in one transaction.
@@ -260,8 +290,8 @@ mod tests {
         assert_eq!(settings.categories.len(), 22);
         assert_eq!(settings.sorts.len(), 17);
         assert_eq!(settings.colors.len(), 8);
-        // The sub-column the reference stick carries.
-        assert_eq!(settings.sub_column, Some(21));
+        // Do not copy the reference stick's personal Comments selection.
+        assert_eq!(settings.sub_column, None);
         let artist = settings.categories.iter().find(|s| s.menu_item == 2).unwrap();
         assert_eq!(artist.name, "ARTIST");
         assert!(artist.visible);

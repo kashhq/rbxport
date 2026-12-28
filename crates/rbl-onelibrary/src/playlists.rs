@@ -56,10 +56,15 @@ pub fn read(conn: &Connection) -> Result<Playlists> {
 /// What one edit does to the two tables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
-    /// New rows, inserted with no artwork.
+    /// New rows, without artwork unless listed in `inherit_metadata`.
     pub create: Vec<PlaylistRow>,
+    /// Retained playlist rows copied to a new ID, with their artwork and
+    /// attributes read before any rows are deleted.
+    pub inherit_metadata: BTreeMap<i64, i64>,
     /// Ids whose name changes.
     pub rename: Vec<(i64, String)>,
+    /// Ids whose parent folder changes.
+    pub reparent: Vec<(i64, i64)>,
     /// Ids whose `sequenceNo` changes.
     pub sequence: Vec<(i64, i64)>,
     /// Ids whose row and contents go.
@@ -71,31 +76,64 @@ pub struct Change {
 /// Opens a database for writing, with the durable rollback journal every
 /// other write to a stick's `exportLibrary.db` uses.
 pub fn open_read_write(path: &Path) -> Result<Connection> {
+    let conn = open_existing_writable(path)?;
+    crate::durable_writes(&conn)?;
+    Ok(conn)
+}
+
+fn open_existing_writable(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|source| crate::Error::Open { path: path.display().to_string(), source })?;
     unlock(&conn, &key::passphrase()?)?;
     conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
-    crate::durable_writes(&conn)?;
     Ok(conn)
+}
+
+/// Checkpoints the WAL of a private database copy without switching its journal mode.
+/// The caller must use a disposable copy, since this writes the database.
+pub fn checkpoint_copy(path: &Path) -> Result<()> {
+    let conn = open_existing_writable(path)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let result: (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    if mode == "wal" && result == (0, 0, 0) {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidQuery.into())
+    }
 }
 
 /// Applies `change` to the database at `path`, in one transaction.
 pub fn apply(path: &Path, change: &Change) -> Result<()> {
     let conn = open_read_write(path)?;
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+    let mut metadata = BTreeMap::new();
+    for (&new, &old) in &change.inherit_metadata {
+        let row: (Option<i64>, i64) = tx.query_row(
+            "SELECT image_id, COALESCE(attribute, 0) FROM playlist WHERE playlist_id = ?1",
+            [old],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        metadata.insert(new, row);
+    }
     for id in &change.delete {
         tx.execute("DELETE FROM playlist_content WHERE playlist_id = ?1", params![id])?;
         tx.execute("DELETE FROM playlist WHERE playlist_id = ?1", params![id])?;
     }
     for row in &change.create {
+        let (image, attribute) = metadata.get(&row.id).copied().unwrap_or((None, row.attribute));
         tx.execute(
             "INSERT INTO playlist (playlist_id, sequenceNo, name, image_id, attribute, playlist_id_parent)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
-            params![row.id, row.sequence, row.name, row.attribute, row.parent],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![row.id, row.sequence, row.name, image, attribute, row.parent],
         )?;
     }
     for (id, name) in &change.rename {
         tx.execute("UPDATE playlist SET name = ?1 WHERE playlist_id = ?2", params![name, id])?;
+    }
+    for (id, parent) in &change.reparent {
+        tx.execute("UPDATE playlist SET playlist_id_parent = ?1 WHERE playlist_id = ?2", params![parent, id])?;
     }
     for (id, sequence) in &change.sequence {
         tx.execute("UPDATE playlist SET sequenceNo = ?1 WHERE playlist_id = ?2", params![sequence, id])?;

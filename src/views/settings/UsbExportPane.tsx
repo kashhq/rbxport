@@ -1,5 +1,6 @@
 import { useId } from "react";
 import { useTranslation } from "@/i18n";
+import { detectPlatform } from "@/lib/shortcuts";
 import { usePreferencesContext } from "@/store/usePreferences";
 import { Section } from "./controls";
 import layout from "./PaneLayout.module.css";
@@ -37,6 +38,17 @@ export function UsbExportPane() {
           checked={preferences.usbExport.deleteUnlistedMusic}
           onChange={event => update("usbExport", { deleteUnlistedMusic: event.target.checked })} />
       </label>
+      <label className={[layout.summary, styles.option].join(" ")}>
+        <span className={styles.details}>
+          <strong id={id + "-r1"}>{t("XDJ-R1 support (experimental)")}</strong>
+          <span id={id + "-r1-help"} className={styles.description}>{t("Create an additional legacy XDJ-R1 database on USB exports.")}{" "}{t("Playback on an XDJ-R1 has not yet been verified.")}</span>
+          <span className={styles.default}>{t("Default: Off")}</span>
+        </span>
+        <input type="checkbox" role="switch" className={controls.toggle}
+          aria-labelledby={id + "-r1"} aria-describedby={id + "-r1-help"}
+          checked={preferences.usbExport.xdjR1Support}
+          onChange={event => update("usbExport", { xdjR1Support: event.target.checked })} />
+      </label>
       <div className={`${layout.summary} ${styles.conversion}`}>
         <label className={styles.conversionToggle}>
           <span className={styles.details}>
@@ -58,7 +70,7 @@ export function UsbExportPane() {
             <option value="mp3">{t("MP3 — 320 kbps")}</option>
           </select>
         </div>
-        <p className={styles.description}>{t("WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.")}</p>
+        <p className={styles.description}>{t("WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.")}</p>
       </div>
       <label className={`${layout.summary} ${styles.option}`}>
         <span className={styles.details}>
@@ -71,6 +83,18 @@ export function UsbExportPane() {
           checked={preferences.usbExport.verifyAllFiles}
           onChange={event => update("usbExport", { verifyAllFiles: event.target.checked })} />
       </label>
+      {/* iTunes and Music do not exist on Linux, so there is no panel to hide. */}
+      {detectPlatform().linux ? null : <label className={`${layout.summary} ${styles.option}`}>
+        <span className={styles.details}>
+          <strong id={`${id}-hide-itunes`}>{t("Hide iTunes panel")}</strong>
+          <span id={`${id}-hide-itunes-help`} className={styles.description}>{t("Leave the iTunes column out of Sync Manager.")}</span>
+          <span className={styles.default}>{t("Default: Off")}</span>
+        </span>
+        <input type="checkbox" role="switch" className={controls.toggle}
+          aria-labelledby={`${id}-hide-itunes`} aria-describedby={`${id}-hide-itunes-help`}
+          checked={preferences.usbExport.hideItunes}
+          onChange={event => update("usbExport", { hideItunes: event.target.checked })} />
+      </label>}
     </Section>
     <Section title={t("Import")} id={USB_EXPORT_SECTIONS.import}>
       {/* What Import brings back. SYNC never imports: device changes reach

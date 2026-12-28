@@ -16,6 +16,12 @@ pub enum ErrorKind {
     Malformed,
     /// The user cancelled a long-running job.
     Cancelled,
+    /// A resource needed for this operation is temporarily held by another process.
+    Busy,
+    /// Undo or Redo was refused because what it would write was changed
+    /// since by something outside the library history (#506). Nothing was
+    /// written; the entry is gone from the history.
+    Conflict,
     /// A bug in our code; the detail is a crash-log reference, not a message for the user.
     Internal,
 }
@@ -53,10 +59,11 @@ impl AppError {
         }
     }
 
+    #[track_caller]
     pub fn internal(detail: impl Into<String>) -> Self {
         let detail = detail.into();
         tracing::error!(error.detail = %detail, "internal error");
-        crate::sentry::capture_internal_error();
+        crate::sentry::capture_internal_error(std::panic::Location::caller());
         Self::new(ErrorKind::Internal, "Something went wrong inside rbxport.").with_detail(detail)
     }
 }

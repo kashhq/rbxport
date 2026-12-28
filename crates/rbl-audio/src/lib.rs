@@ -12,6 +12,7 @@
     reason = "sample counts and durations convert between usize and f64 throughout decoding"
 )]
 
+pub mod aifc;
 pub mod compatibility;
 
 use std::path::Path;
@@ -98,32 +99,81 @@ pub struct MonoStream {
     source_channels: u16,
     buffer: Option<SampleBuffer<f32>>,
     mono: Vec<f32>,
-    /// What is left of the file's lead on rekordbox's timeline: frames of
-    /// silence still to hand out when positive, decoded frames still to drop
-    /// when negative. See [`rekordbox_lead`].
-    lead: i64,
+    /// The same frames as 16-bit stereo: see [`MonoStream::next_frames`].
+    stereo: Vec<[i16; 2]>,
+    /// Frames of silence still to hand out before the first decoded one.
+    /// See [`timeline`].
+    silence: u64,
+    /// Decoded frames still to drop from the front: an MP3's frames that
+    /// rekordbox does not map, or an AAC track's declared priming.
+    skip: u64,
+    /// Decoded frames still to hand out, when the container declares where
+    /// the music ends: an AAC track's valid length.
+    remaining: Option<u64>,
     /// How many frames the container says the file holds, lead included,
     /// when it says.
     expected: Option<u64>,
 }
 
-/// Source-rate frames rekordbox's timeline for a file runs ahead of what
-/// symphonia decodes from it, zero for anything but an MP3 that rekordbox
-/// maps differently. Every time analysis writes (beats, cues, waveform
-/// columns) and every time read back for audio is on rekordbox's timeline,
-/// so decoding for either starts this much later. See [`rbl_core::mpeg`].
-fn rekordbox_lead(path: &Path, codec: symphonia::core::codecs::CodecType) -> i64 {
-    if codec != symphonia::core::codecs::CODEC_TYPE_MP3 {
-        return 0;
+/// The most frames of opening silence [`MonoStream`] hands out in one chunk:
+/// about a second and a half at 44.1 kHz, a few packets' worth.
+pub const SILENCE_CHUNK: usize = 1 << 16;
+
+/// Where a file's timeline starts and ends against the frames symphonia
+/// decodes from it, in source-rate frames. Every time analysis writes (beats,
+/// cues, waveform columns) and every time read back for audio is on this
+/// timeline, so all decoding (analysis, waveform, the player's deck, a range
+/// export) goes through [`timeline`] and starts and ends in the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Timeline {
+    /// Silence the track opens with, before the first kept decoded frame.
+    pub silence: u64,
+    /// Decoded frames dropped from the start.
+    pub skip: u64,
+    /// Where the decoded stream ends, counted from its first decoded frame,
+    /// when the container says.
+    pub end: Option<u64>,
+    /// `end` is a declared valid length decoding stops at, not just the
+    /// container's total.
+    pub cut_at_end: bool,
+}
+
+impl Timeline {
+    /// Decoded frames the track keeps, when the container declares a valid length.
+    pub fn kept(&self) -> Option<u64> {
+        self.cut_at_end.then(|| self.end.map(|end| end.saturating_sub(self.skip))).flatten()
     }
-    std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file))
+}
+
+/// The timeline of a file whose first audio track is `codec` at `sample_rate`:
+///
+/// - an MP3 starts where rekordbox's does, see [`rbl_core::mpeg`];
+/// - AAC in an MP4 starts after the encoder priming its edit list (or an
+///   `iTunSMPB` tag) declares, and ends at the valid length it declares, with
+///   a leading empty edit as silence. See [`rbl_core::mp4`]. Raw ADTS `.aac`
+///   is not an MP4 and is left as decoded;
+/// - anything else, ALAC included, is as decoded. ALAC carries no priming of
+///   its own, and no evidence says its edit list is used the same way.
+pub fn timeline(path: &Path, codec: symphonia::core::codecs::CodecType, sample_rate: u32) -> Timeline {
+    use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP3};
+    if codec == CODEC_TYPE_MP3 {
+        let lead = std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file));
+        return Timeline { silence: lead.max(0).unsigned_abs(), skip: lead.min(0).unsigned_abs(), ..Timeline::default() };
+    }
+    if codec == CODEC_TYPE_AAC {
+        let timing = std::fs::File::open(path).ok().and_then(|mut file| rbl_core::mp4::aac_timing(&mut file, sample_rate));
+        if let Some(t) = timing {
+            return Timeline { silence: t.silence, skip: t.skip, end: t.end, cut_at_end: t.cut_at_end };
+        }
+    }
+    Timeline::default()
 }
 
 impl MonoStream {
     /// Opens a file and its first audio track.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let stream = MediaSourceStream::new(Box::new(file), symphonia::core::io::MediaSourceStreamOptions::default());
+        let (source, aifc) = aifc::open(path)?;
+        let stream = MediaSourceStream::new(source, symphonia::core::io::MediaSourceStreamOptions::default());
 
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -132,7 +182,7 @@ impl MonoStream {
 
         let probed = symphonia::default::get_probe()
             .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
-            .map_err(|e| AudioError::Unsupported(e.to_string()))?;
+            .map_err(|e| AudioError::Unsupported(aifc.describe(e)))?;
         let format = probed.format;
 
         let track = format
@@ -149,9 +199,25 @@ impl MonoStream {
             .codec_params
             .channels
             .map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
-        let lead = rekordbox_lead(path, track.codec_params.codec);
-        let expected = track.codec_params.n_frames.map(|frames| frames.saturating_add_signed(lead));
-        Ok(Self { format, decoder, track_id, sample_rate, source_channels, buffer: None, mono: Vec::new(), lead, expected })
+        let timeline = timeline(path, track.codec_params.codec, sample_rate);
+        let expected = timeline
+            .end
+            .or(track.codec_params.n_frames)
+            .map(|frames| frames.saturating_add(timeline.silence).saturating_sub(timeline.skip));
+        Ok(Self {
+            format,
+            decoder,
+            track_id,
+            sample_rate,
+            source_channels,
+            buffer: None,
+            mono: Vec::new(),
+            stereo: Vec::new(),
+            silence: timeline.silence,
+            skip: timeline.skip,
+            remaining: timeline.kept(),
+            expected,
+        })
     }
 
     /// How many samples the stream is expected to hand out in all, from the
@@ -172,19 +238,35 @@ impl MonoStream {
         self.source_channels
     }
 
+    /// The next packet's samples, downmixed, beside the same frames as
+    /// 16-bit stereo: what rekordbox's waveform analysis reads, one channel
+    /// twice for a mono file and the first two of any more.
+    pub fn next_frames(&mut self) -> Option<(&[f32], &[[i16; 2]])> {
+        self.next_chunk()?;
+        Some((&self.mono, &self.stereo))
+    }
+
     /// The next packet's samples, downmixed; `None` at the end of the file.
     ///
     /// `next_packet` reports the end of the stream as an error, so any error
     /// there ends it. A damaged packet mid-file is skipped rather than
     /// discarding what came before it.
     pub fn next_chunk(&mut self) -> Option<&[f32]> {
-        if self.lead > 0 {
+        if self.silence > 0 {
+            // At most `SILENCE_CHUNK` frames at a time, so the opening silence
+            // never needs a buffer as long as the silence itself.
+            let lead = usize::try_from(self.silence.min(SILENCE_CHUNK as u64)).unwrap_or(SILENCE_CHUNK);
             self.mono.clear();
-            self.mono.resize(usize::try_from(self.lead).unwrap_or(0), 0.0);
-            self.lead = 0;
+            self.mono.resize(lead, 0.0);
+            self.stereo.clear();
+            self.stereo.resize(lead, [0, 0]);
+            self.silence -= lead as u64;
             return Some(&self.mono);
         }
         loop {
+            if self.remaining == Some(0) {
+                return None;
+            }
             let packet = self.format.next_packet().ok()?;
             if packet.track_id() != self.track_id {
                 continue;
@@ -195,8 +277,11 @@ impl MonoStream {
                 // as it does in rekordbox: dropping it would move everything
                 // after it earlier.
                 Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                    let silence = usize::try_from(packet.dur).unwrap_or(0);
                     self.mono.clear();
-                    self.mono.resize(usize::try_from(packet.dur).unwrap_or(0), 0.0);
+                    self.mono.resize(silence, 0.0);
+                    self.stereo.clear();
+                    self.stereo.resize(silence, [0, 0]);
                     if self.drop_lead() {
                         return Some(&self.mono);
                     }
@@ -216,23 +301,38 @@ impl MonoStream {
             let channels = spec.channels.count().max(1);
             self.mono.clear();
             self.mono.extend(interleaved.samples().chunks(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));
+            self.stereo.clear();
+            self.stereo.extend(
+                interleaved.samples().chunks(channels).map(|frame| [to_i16(frame[0]), to_i16(*frame.get(1).unwrap_or(&frame[0]))]),
+            );
             if self.drop_lead() {
                 return Some(&self.mono);
             }
         }
     }
 
-    /// Drops what a negative lead still owes from the front of `mono`, and
-    /// says whether anything is left to hand out.
+    /// Drops what the start still owes from the front of `mono`, keeps no
+    /// more than the declared length allows, and says whether anything is
+    /// left to hand out.
     fn drop_lead(&mut self) -> bool {
-        if self.lead < 0 {
-            let owed = usize::try_from(self.lead.unsigned_abs()).unwrap_or(usize::MAX);
-            let dropped = owed.min(self.mono.len());
-            self.mono.drain(..dropped);
-            self.lead += dropped as i64;
+        let dropped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(self.mono.len());
+        self.mono.drain(..dropped);
+        self.stereo.drain(..dropped);
+        self.skip -= dropped as u64;
+        if let Some(remaining) = self.remaining.as_mut() {
+            let keep = usize::try_from(*remaining).unwrap_or(usize::MAX).min(self.mono.len());
+            self.mono.truncate(keep);
+            self.stereo.truncate(keep);
+            *remaining -= keep as u64;
         }
         !self.mono.is_empty()
     }
+}
+
+/// A decoded sample as a 16-bit decode holds it: symphonia's own conversion,
+/// so the frames match what decoding straight to `i16` gives.
+fn to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32_768.0) as i16
 }
 
 /// Writes the stretch of a file between `from_secs` and `to_secs` as a
@@ -243,15 +343,18 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
     if to_secs <= from_secs || from_secs < 0.0 || !to_secs.is_finite() {
         return Err(AudioError::Unsupported("the range is empty".into()));
     }
-    let file = std::fs::File::open(source)?;
-    let stream = MediaSourceStream::new(Box::new(file), symphonia::core::io::MediaSourceStreamOptions::default());
+    // The same view of the file as [`MonoStream`] and export: an AIFF's
+    // sound chunk ends where its samples do rather than eight bytes into the
+    // chunk after them, and an AIFF-C alias for PCM decodes. See [`aifc`].
+    let (media, aifc) = aifc::open(source)?;
+    let stream = MediaSourceStream::new(media, symphonia::core::io::MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(ext) = source.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
         .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| AudioError::Unsupported(e.to_string()))?;
+        .map_err(|e| AudioError::Unsupported(aifc.describe(e)))?;
     let mut format = probed.format;
     let track = format
         .tracks()
@@ -268,20 +371,20 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
     // Interleaved frames of the range, as `i16`.
     let mut pcm: Vec<i16> = Vec::new();
     let mut buffer: Option<SampleBuffer<f32>> = None;
-    // The range is on rekordbox's timeline, where the first decoded frame is
-    // at the file's lead; before it is silence. See [`rekordbox_lead`].
-    let lead = rekordbox_lead(source, track.codec_params.codec);
-    let mut frame_at = lead;
+    // The range is on the file's timeline (see [`timeline`]): it opens with
+    // `silence`, and the decoded frames before `skip` or from the declared end
+    // are not on it. A decoded frame `d` is the track's frame `d - skip + silence`.
+    let timeline = timeline(source, track.codec_params.codec, sample_rate);
     let mut first = (from_secs * f64::from(sample_rate)) as u64;
     let mut last = (to_secs * f64::from(sample_rate)) as u64;
+    // The silence is written once the channel count is certain: a container
+    // may not declare it before the first packet is decoded.
+    let mut quiet = if first < timeline.silence { (timeline.silence.min(last) - first) as usize } else { 0 };
+    let kept_to = timeline.cut_at_end.then_some(timeline.end).flatten().unwrap_or(u64::MAX);
+    let mut decoded_at = 0u64;
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
             continue;
-        }
-        if frame_at > first as i64 && pcm.is_empty() {
-            // The range opens inside a positive lead: its silence first.
-            let quiet = (frame_at.min(last as i64) - first as i64) as usize;
-            pcm.resize(quiet * channels, 0);
         }
         let silent: Vec<f32>;
         let samples = match decoder.decode(&packet) {
@@ -304,22 +407,43 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
             }
             Err(_) => break,
         };
-        let count = (samples.len() / channels) as i64;
-        let packet_start = frame_at;
-        frame_at += count;
-        if frame_at <= first as i64 {
+        if quiet > 0 {
+            pcm.resize(quiet * channels, 0);
+            quiet = 0;
+        }
+        let count = (samples.len() / channels) as u64;
+        let packet_start = decoded_at;
+        decoded_at += count;
+        // The decoded frames of this packet that are on the track.
+        let kept_from = packet_start.max(timeline.skip);
+        let kept_end = decoded_at.min(kept_to);
+        if kept_end <= kept_from {
+            if packet_start >= kept_to {
+                break;
+            }
             continue;
         }
-        let take_from = (first as i64 - packet_start).max(0) as usize;
-        let take_to = ((last as i64 - packet_start).max(0) as usize).min(count as usize);
+        let on_track = |decoded: u64| decoded - timeline.skip + timeline.silence;
+        let (from, to) = (on_track(kept_from), on_track(kept_end));
+        if last <= from {
+            break;
+        }
+        if to <= first {
+            continue;
+        }
+        let take_from = (first.max(from) - from + (kept_from - packet_start)) as usize;
+        let take_to = (last.min(to) - from + (kept_from - packet_start)) as usize;
         for frame in samples.chunks(channels).take(take_to).skip(take_from) {
             for &sample in frame {
                 pcm.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
             }
         }
-        if frame_at >= last as i64 {
+        if to >= last {
             break;
         }
+    }
+    if quiet > 0 {
+        pcm.resize(quiet * channels, 0);
     }
     if pcm.is_empty() {
         return Err(AudioError::Unsupported("no audio in the range".into()));
@@ -396,6 +520,32 @@ mod tests {
         // The mono mix of the ramp from 0.5 s: half of 0.25.
         assert!((back.samples[0] - 0.125).abs() < 0.01, "{}", back.samples[0]);
         assert!(write_range_wav(&source, 1.0, 0.5, &out).is_err());
+    }
+
+    /// rekordbox's waveforms read both channels, so the stream hands out each
+    /// chunk's frames as the file holds them beside the downmix; a mono file's
+    /// one channel stands for both.
+    #[test]
+    fn the_frames_beside_the_downmix_are_the_files_own_stereo() {
+        let dir = tempfile::tempdir().unwrap();
+        let stereo = dir.path().join("stereo.wav");
+        let samples: Vec<f32> = (0..2_000).flat_map(|i| [i as f32 / 4_000.0, -0.25]).collect();
+        write_wav(&stereo, 8_000, 2, &samples);
+        let mut stream = MonoStream::open(&stereo).unwrap();
+        let mut frames = Vec::new();
+        while let Some((mono, chunk)) = stream.next_frames() {
+            assert_eq!(mono.len(), chunk.len());
+            frames.extend_from_slice(chunk);
+        }
+        let written = |x: f32| (x * 32767.0) as i16;
+        assert_eq!(frames.len(), 2_000);
+        assert_eq!(frames[1_000], [written(0.25), written(-0.25)]);
+
+        let mono = dir.path().join("mono.wav");
+        write_wav(&mono, 8_000, 1, &[0.5; 100]);
+        let mut stream = MonoStream::open(&mono).unwrap();
+        let (_, chunk) = stream.next_frames().unwrap();
+        assert_eq!(chunk[0], [written(0.5), written(0.5)]);
     }
 
     #[test]
@@ -492,6 +642,68 @@ mod tests {
         mp3
     }
 
+    /// Where an MP3's frame `index` starts, counting its Info frame as 0.
+    fn frame_at(bytes: &[u8], index: usize) -> usize {
+        let mut at = bytes.windows(2).position(|w| w == [0xFF, 0xFB]).unwrap();
+        for _ in 0..index {
+            at += 1044 + usize::from((bytes[at + 2] >> 1) & 1);
+        }
+        assert_eq!(&bytes[at..at + 2], &[0xFF, 0xFB]);
+        at
+    }
+
+    /// The MP3 with its fourth frame claiming 511 big values in its first
+    /// granule, more than a granule holds: symphonia refuses to decode it, as
+    /// it does the broken frames some files open with.
+    fn damaged_mp3(mp3: &Path) -> std::path::PathBuf {
+        let mut bytes = std::fs::read(mp3).unwrap();
+        let at = frame_at(&bytes, 3);
+        // Side information: main_data_begin (9 bits), private bits (3),
+        // scfsi (8), part2_3_length (12), then big_values (9).
+        bytes[at + 8] = 0xFF;
+        bytes[at + 9] |= 0x80;
+        let damaged = mp3.with_file_name("damaged.mp3");
+        std::fs::write(&damaged, bytes).unwrap();
+        damaged
+    }
+
+    /// The MP3 with its first audio frame in plain stereo, where the Info
+    /// frame and the rest are joint: rekordbox starts its map a frame after
+    /// that one, so its timeline begins a frame into symphonia's.
+    fn restarted_mp3(mp3: &Path) -> std::path::PathBuf {
+        let mut bytes = std::fs::read(mp3).unwrap();
+        let at = frame_at(&bytes, 1);
+        bytes[at + 3] &= 0x3F;
+        let restarted = mp3.with_file_name("restarted.mp3");
+        std::fs::write(&restarted, bytes).unwrap();
+        restarted
+    }
+
+    /// Everything `next_frames` hands out, the downmix and the stereo frames
+    /// as two runs, each chunk's two views checked to be as long.
+    fn frames_of(path: &Path) -> (Vec<f32>, Vec<[i16; 2]>) {
+        let mut stream = MonoStream::open(path).unwrap();
+        let (mut mono, mut stereo) = (Vec::new(), Vec::new());
+        while let Some((chunk, frames)) = stream.next_frames() {
+            assert_eq!(chunk.len(), frames.len(), "a chunk's downmix and stereo are the same frames");
+            mono.extend_from_slice(chunk);
+            stereo.extend_from_slice(frames);
+        }
+        (mono, stereo)
+    }
+
+    /// Each stereo frame is the one its downmix sample was made from: a frame
+    /// out of step on a 440 Hz tone is off by thousands of times more.
+    fn assert_in_step(mono: &[f32], stereo: &[[i16; 2]]) {
+        assert_eq!(mono.len(), stereo.len());
+        let worst = mono
+            .iter()
+            .zip(stereo)
+            .map(|(m, [l, r])| (m - (f32::from(*l) + f32::from(*r)) / 65_536.0).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(worst < 2.0 / 32_768.0, "{worst}");
+    }
+
     /// The file as symphonia decodes it, mono, with nothing moved.
     fn symphonia_mono(path: &Path) -> Vec<f32> {
         let file = std::fs::File::open(path).unwrap();
@@ -531,27 +743,45 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
         let whole = decode_mono(&mp3, None).unwrap().samples;
-        // The fourth frame claims 511 big values in its first granule, more
-        // than a granule holds: symphonia refuses to decode it, as it does
-        // the broken frames some files open with.
-        let mut bytes = std::fs::read(&mp3).unwrap();
-        let mut at = bytes.windows(2).position(|w| w == [0xFF, 0xFB]).unwrap();
-        for _ in 0..3 {
-            at += 1044 + usize::from((bytes[at + 2] >> 1) & 1);
-        }
-        assert_eq!(&bytes[at..at + 2], &[0xFF, 0xFB]);
-        // Side information: main_data_begin (9 bits), private bits (3),
-        // scfsi (8), part2_3_length (12), then big_values (9).
-        bytes[at + 8] = 0xFF;
-        bytes[at + 9] |= 0x80;
-        let damaged = dir.path().join("damaged.mp3");
-        std::fs::write(&damaged, bytes).unwrap();
+        let damaged = damaged_mp3(&mp3);
         let audio = decode_mono(&damaged, None).unwrap().samples;
         assert_eq!(audio.len(), whole.len(), "a dropped packet moves everything after it");
         // What follows the damage is where it was.
         let tail = whole.len() - 22_050;
         let drift = audio[tail..].iter().zip(&whole[tail..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(drift < 1e-6, "{drift}");
+    }
+
+    #[test]
+    fn an_mp3_s_stereo_frames_open_with_the_silence_rekordbox_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = lame_mp3(dir.path());
+        let (mono, stereo) = frames_of(&mp3);
+        assert_eq!(mono, decode_mono(&mp3, None).unwrap().samples);
+        assert!(stereo[..1152].iter().all(|&frame| frame == [0, 0]));
+        assert_in_step(&mono, &stereo);
+    }
+
+    #[test]
+    fn an_mp3_s_stereo_frames_drop_what_rekordbox_does_not_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let restarted = restarted_mp3(&lame_mp3(dir.path()));
+        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::fs::File::open(&restarted).unwrap()), -1152);
+        let (mono, stereo) = frames_of(&restarted);
+        assert_eq!(mono.len(), symphonia_mono(&restarted).len() - 1152);
+        assert_in_step(&mono, &stereo);
+    }
+
+    #[test]
+    fn a_damaged_mp3_packet_is_silence_in_the_stereo_frames_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = lame_mp3(dir.path());
+        let (mono, stereo) = frames_of(&damaged_mp3(&mp3));
+        assert_eq!(mono, decode_mono(&damaged_mp3(&mp3), None).unwrap().samples);
+        assert_eq!(stereo.len(), frames_of(&mp3).1.len(), "the damaged packet keeps its place");
+        // The Info frame's silence and two good frames, then the damaged one.
+        assert!(stereo[3 * 1152..4 * 1152].iter().all(|&frame| frame == [0, 0]));
+        assert_in_step(&mono, &stereo);
     }
 
     #[test]
@@ -570,3 +800,5 @@ mod tests {
         assert!(drift < 1e-3, "{drift}");
     }
 }
+
+pub mod legacy;

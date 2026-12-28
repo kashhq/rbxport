@@ -8,6 +8,7 @@
 
 /** A rendered preview, cached as a bitmap so scrolling is a `drawImage`. */
 import theme from "@/styles/theme";
+import { memoryCueListColour, memoryCueMarkerColour } from "@/lib/memoryCueColours";
 
 export interface RenderedWaveform {
   bitmap: ImageBitmap | HTMLCanvasElement;
@@ -43,6 +44,24 @@ export function strideOf(palette: WavePalette, detail: boolean): number {
     case "blue": return 1;
     case "rgb": return detail ? 2 : 6;
   }
+}
+
+/** First detail point with height, after a short silent prefix. Color-only
+ * bits can be set in silent PWV3/PWV5 points. */
+export function detailWaveAttackColumn(data: Uint8Array, palette: WavePalette): number | null {
+  const stride = strideOf(palette, true);
+  const columns = Math.min(Math.floor(data.length / stride), 16);
+  for (let column = 0; column < columns; column += 1) {
+    const at = column * stride;
+    let hasHeight: boolean;
+    switch (palette) {
+      case "blue": hasHeight = ((data[at] ?? 0) & HEIGHT_MASK) !== 0; break;
+      case "rgb": hasHeight = (((data[at + 1] ?? 0) >> 2) & HEIGHT_MASK) !== 0; break;
+      case "3band": hasHeight = data.subarray(at, at + 3).some(value => value !== 0); break;
+    }
+    if (hasHeight) return column === 0 ? null : column;
+  }
+  return null;
 }
 
 /** The tag to ask the backend for, per palette and resolution. */
@@ -240,7 +259,7 @@ export function drawBands(
     // caller has already clipped that span at the file's start and end.
     if (low === 0 && mid === 0 && high === 0) {
       ctx.fillStyle = bandColour(BAND_LOW | BAND_HIGH);
-      ctx.fillRect(x, half ? floor : centre, 1, 1);
+      ctx.fillRect(x, half ? floor - 1 : centre, 1, 1);
       continue;
     }
 
@@ -412,7 +431,7 @@ export function drawColumns(
       // See the equivalent three-band path above: silence is a visible,
       // horizontal zero-amplitude line, not a hole in the file.
       ctx.fillStyle = bandColour(BAND_LOW | BAND_HIGH);
-      ctx.fillRect(x, half ? floor : centre, 1, 1);
+      ctx.fillRect(x, half ? floor - 1 : centre, 1, 1);
       continue;
     }
     ctx.fillStyle = peak.colour;
@@ -455,9 +474,16 @@ export function drawPcmWave(
   height: number,
   palette: WavePalette,
   visible: { from: number; to: number } = { from: 0, to: 1 },
+  /** Rows left clear at the top and bottom, in device pixels, as `drawBands` takes them. */
+  inset: { top: number; bottom: number } = { top: 0, bottom: 0 },
 ): void {
   ctx.clearRect(0, 0, width, height);
-  const lanes = [height * 0.25 + 0.5, height * 0.75 + 0.5] as const;
+  // The stereo lanes share the PWV7 waveform's band, keeping the same
+  // cue lane and lower inset when switching to close zoom.
+  const top = Math.max(0, Math.min(inset.top, height / 2 - 1));
+  const bottom = Math.max(0, Math.min(inset.bottom, height / 2 - 1));
+  const usable = Math.max(1, height - top - bottom);
+  const lanes = [top + usable * 0.25 + 0.5, top + usable * 0.75 + 0.5] as const;
   const from = visible.from;
   const to = Math.max(from + 1e-6, visible.to);
   // Silence has a visible zero-amplitude line in each stereo lane, rather
@@ -487,7 +513,7 @@ export function drawPcmWave(
       peak = Math.max(peak, Math.abs(values.getInt16(column * 8 + part * 2, true)));
     }
   }
-  const scale = Math.max(1, height / 4 - 2) / Math.max(peak, 1);
+  const scale = Math.max(1, usable / 4 - 2) / Math.max(peak, 1);
   const sampleAt = (fraction: number, lane: number, edge: number): number => {
     const at = Math.max(0, Math.min(fraction * (columns - 1), columns - 1));
     const column = Math.floor(at);
@@ -668,14 +694,18 @@ export function drawPreviewCues(
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (const [letter, positionMs, colour] of cues) {
-    const at = Math.min(Math.max(positionMs / durationMs, 0), 1);
-    // Whole device pixels, so the square has a crisp edge at every DPR.
-    const x = Math.round(Math.min(at * width, width - size));
+    const x = previewBadgePixelLeft(positionMs, durationMs, width, size);
     ctx.fillStyle = colour ?? CUE_HOT;
     ctx.fillRect(x, 0, size, size);
     ctx.fillStyle = CUE_HOT_TEXT;
     ctx.fillText(letter, x + size / 2, size / 2);
   }
+}
+
+/** The hot badge starts on a whole device pixel and stays inside the strip. */
+function previewBadgePixelLeft(positionMs: number, durationMs: number, width: number, size: number): number {
+  const fraction = Math.min(Math.max(positionMs / durationMs, 0), 1);
+  return Math.round(Math.min(fraction * width, width - size));
 }
 
 /**
@@ -709,21 +739,37 @@ export function previewClickMs(
   return fraction * durationMs;
 }
 
-/** Memory cues use centered red downward triangles, below hot-cue badges. */
+/**
+ * Memory cues use centered downward triangles, below hot-cue badges, each in
+ * its own colour (`colours`, `djmdCue.Color` in `positions` order) and red
+ * without one, as `BrowseHelper::getCueImageForPreview` draws them.
+ */
 export function drawPreviewMemoryCues(
   ctx: CanvasRenderingContext2D, positions: readonly number[], durationMs: number, width: number, dpr: number,
+  colours: readonly number[] = [], deviceHotCues?: readonly PreviewCue[],
 ): void {
   if (durationMs <= 0 || width <= 0 || positions.length === 0) return;
   const half = 3 * dpr;
   const height = 4 * dpr;
-  ctx.fillStyle = theme.color.cueHead.value;
-  for (const position of positions) {
-    if (position < 0 || position > durationMs || !Number.isFinite(position)) continue;
-    const x = Math.round(position / durationMs * width);
+  const badgeSize = PREVIEW_BADGE * dpr;
+  // USB catalogs can truncate the duration while storing cue times in milliseconds.
+  const endOfFractionalSecond = durationMs + 1000;
+  for (const [index, position] of positions.entries()) {
+    if (!Number.isFinite(position) || position < 0) continue;
+    const pastDuration = position > durationMs;
+    if (pastDuration && (!deviceHotCues || position >= endOfFractionalSecond)) continue;
+    const own = memoryCueListColour(colours[index]);
+    ctx.fillStyle = own ? memoryCueMarkerColour(own) : theme.color.cueHead.value;
+    const x = pastDuration ? Math.max(0, width - half) : Math.round(position / durationMs * width);
+    // A late hot cue can cover the entire right-edge triangle. Keep its
+    // badge in place and use the clear band below for the fractional cue.
+    const overlap = pastDuration && deviceHotCues?.some(([, at]) =>
+      previewBadgePixelLeft(at, durationMs, width, badgeSize) + badgeSize > x - half);
+    const y = overlap ? badgeSize : 0;
     ctx.beginPath();
-    ctx.moveTo(x - half, 0);
-    ctx.lineTo(x + half, 0);
-    ctx.lineTo(x, height);
+    ctx.moveTo(x - half, y);
+    ctx.lineTo(x + half, y);
+    ctx.lineTo(x, y + height);
     ctx.closePath();
     ctx.fill();
   }
@@ -736,6 +782,7 @@ export async function renderPreview(
   height: number,
   dpr: number,
   palette: WavePalette = "3band",
+  half = true,
 ): Promise<RenderedWaveform | null> {
   const w = Math.max(1, Math.round(width * dpr));
   const h = Math.max(1, Math.round(height * dpr));
@@ -744,8 +791,9 @@ export async function renderPreview(
   canvas.height = h;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
-  // The row preview: half height from the baseline, bands stacked.
-  drawWave(ctx, data, w, h, palette, false, true);
+  // The row preview: by default half height from the baseline, bands
+  // stacked; centred when Full/Preview Waveform is set to Full.
+  drawWave(ctx, data, w, h, palette, false, half);
 
   // An ImageBitmap blits faster than a canvas element; fall back where the
   // browser lacks it rather than failing to draw at all.
@@ -761,15 +809,15 @@ export async function renderPreview(
 
 /** Bounded cache of rendered previews, keyed by track and size. */
 export class WaveformCache {
-  #entries = new Map<string, RenderedWaveform>();
+  #entries = new Map<string, { trackId: string; rendered: RenderedWaveform }>();
   #max: number;
 
   constructor(max = 500) {
     this.#max = max;
   }
 
-  static key(trackId: string, width: number, dpr: number): string {
-    return `${trackId}:${Math.round(width)}:${dpr}`;
+  static key(trackId: string, width: number, height: number, dpr: number): string {
+    return `${trackId}:${Math.round(width)}:${Math.round(height)}:${dpr}`;
   }
 
   get(key: string): RenderedWaveform | undefined {
@@ -778,16 +826,16 @@ export class WaveformCache {
       this.#entries.delete(key);
       this.#entries.set(key, hit);
     }
-    return hit;
+    return hit?.rendered;
   }
 
-  set(key: string, value: RenderedWaveform): void {
+  set(key: string, trackId: string, rendered: RenderedWaveform): void {
     this.#entries.delete(key);
-    this.#entries.set(key, value);
+    this.#entries.set(key, { trackId, rendered });
     while (this.#entries.size > this.#max) {
       const oldest = this.#entries.keys().next();
       if (oldest.done) break;
-      const evicted = this.#entries.get(oldest.value);
+      const evicted = this.#entries.get(oldest.value)?.rendered;
       // Release the GPU-side copy explicitly; the GC will not do it promptly.
       if (evicted && "close" in evicted.bitmap) evicted.bitmap.close();
       this.#entries.delete(oldest.value);
@@ -800,17 +848,16 @@ export class WaveformCache {
 
   /** Drops every rendering of one track: its analysis was rewritten. */
   forget(trackId: string): void {
-    const marker = `:${trackId}:`;
     for (const [key, entry] of this.#entries) {
-      if (!key.includes(marker)) continue;
-      if ("close" in entry.bitmap) entry.bitmap.close();
+      if (entry.trackId !== trackId) continue;
+      if ("close" in entry.rendered.bitmap) entry.rendered.bitmap.close();
       this.#entries.delete(key);
     }
   }
 
   clear(): void {
-    for (const entry of this.#entries.values()) {
-      if ("close" in entry.bitmap) entry.bitmap.close();
+    for (const { rendered } of this.#entries.values()) {
+      if ("close" in rendered.bitmap) rendered.bitmap.close();
     }
     this.#entries.clear();
   }

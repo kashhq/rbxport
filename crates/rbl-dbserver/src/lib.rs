@@ -15,6 +15,7 @@
 //! Nothing here opens a socket; it is a codec, so it is testable exhaustively.
 
 pub mod catalog;
+mod legacy_cues;
 pub mod filter;
 pub mod item;
 pub mod keys;
@@ -360,7 +361,8 @@ pub mod kind {
     /// The all-content track list used by RX3 load/search-depth transitions.
     /// It has the same `[context, sort]` shape and contents as
     /// [`TRACK_MENU`], but comes from the player-side `dbcl_GetTrack_Content`
-    /// path.
+    /// path. With a track id in a third argument (`[context, sort, id]`, sent
+    /// when loading a search result) it lists just that track.
     pub const CONTENT_TRACKS: u16 = 0x1200;
     /// Distinct rounded BPM values.
     pub const BPM_MENU: u16 = 0x1006;
@@ -471,6 +473,8 @@ pub mod kind {
     pub const SAVE_WAVEFORM: u16 = 0x2005;
     /// Track information: the path and the copyright text (7 rows).
     pub const TRACK_INFO: u16 = 0x2102;
+    /// Read the track's legacy USB cue records.
+    pub const LEGACY_CUES: u16 = 0x2104;
     /// The beat grid.
     pub const BEAT_GRID: u16 = 0x2204;
     pub const SAVE_GRID_OFFSET: u16 = 0x2605;

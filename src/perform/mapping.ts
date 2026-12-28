@@ -100,8 +100,8 @@ export const PAD_ACTIONS: Readonly<Record<PerformPadMode, readonly ShiftPair[]>>
 };
 
 /**
- * The browse section. LOAD 1 and 2 are `loadPlayer1` (upstream's, registered
- * by Player A) and `loadPlayer2` (ours, an `FLX:` row Player B registers).
+ * The browse section. LOAD 1 and 2 are upstream's `loadPlayer1` and
+ * `loadPlayer2`, registered by Player A and Player B.
  * Upstream has no command for pressing the browse knob (Enter is
  * `loadPlayer1`), so the press runs nothing.
  */

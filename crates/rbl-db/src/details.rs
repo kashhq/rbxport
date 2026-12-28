@@ -23,8 +23,8 @@
 //! - **`Lyricist`** is a plain text column on the track, not a reference.
 //! - **`Subtitle`** holds what the ID3 subtitle frame holds — "extended mix",
 //!   "Original Mix", "remastered" on the 479 rows that have one — which is
-//!   the field rekordbox labels Mix Name. Read as that; not written, because
-//!   no capture shows a non-empty Mix Name to confirm it.
+//!   the field rekordbox labels Mix Name. File imports and Reload Tag store
+//!   the embedded subtitle here.
 //! - **`HotCueAutoLoad`** is the text `"on"` on all 38,681 rows. What the
 //!   unticked box is spelled as has never been seen, so it is not written.
 //! - **`DeliveryControl`** is `"on"` on 220 rows, `""` on 825 and NULL on the
@@ -274,6 +274,41 @@ pub fn artist_role_track_ids(conn: &Connection, role: ArtistRole, artist: u32) -
     Ok(rows.filter_map(std::result::Result::ok).collect())
 }
 
+
+/// The timing and raw MPEG words read by the legacy player cue protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyTrackCue {
+    pub kind: u8,
+    pub in_ms: u32,
+    pub out_ms: Option<u32>,
+    pub mpeg_words: [u32; 4],
+}
+
+pub fn legacy_track_cues(conn: &Connection, track: u32) -> Result<Vec<LegacyTrackCue>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT Kind, InMsec, OutMsec, InMpegFrame, OutMpegFrame, InMpegAbs, OutMpegAbs
+         FROM djmdCue
+         WHERE ContentID = ?1 AND rb_local_deleted = 0 AND typeof(Kind) = 'integer' AND Kind BETWEEN 0 AND 4
+         ORDER BY Kind",
+    )?;
+    let cues = stmt.query_map([track.to_string()], |row| {
+        let out_ms = small(number(row, 2));
+        // The legacy reader copies the four low 32-bit words verbatim.
+        let word = |index| {
+            let [a, b, c, d, ..] = number(row, index).to_le_bytes();
+            u32::from_le_bytes([a, b, c, d])
+        };
+        Ok(LegacyTrackCue {
+            kind: row.get(0)?,
+            in_ms: small(number(row, 1)),
+            out_ms: (out_ms > 0).then_some(out_ms),
+            mpeg_words: [word(3), word(4), word(5), word(6)],
+        })
+    })?;
+    Ok(cues.collect::<rusqlite::Result<_>>()?)
+}
+
+
 /// Saved notes for the live memory and hot cues of one track.
 pub fn cue_comments(
     conn: &Connection,
@@ -287,7 +322,9 @@ pub fn cue_comments(
 }
 
 /// The `Color` value of each live memory cue. Rekordbox stores 0..7 for the
-/// named palette and 255 for no colour. Kind 4, the memory loop set as the
+/// named palette and 255 or -1 for no colour (rekordbox 7.2.14 writes -1 on a
+/// memory cue it creates [OBS chris-win11 test library, issue #533]); both
+/// read as 255 here. Kind 4, the memory loop set as the
 /// Active Loop, is a memory cue too.
 pub fn memory_cue_colours(
     conn: &Connection,
@@ -517,6 +554,27 @@ fn my_tags_of(conn: &Connection, id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The My Tags every one of `ids` carries: the ticks the My Tag panel
+/// shows for a selection. rekordbox keeps a tag ticked only when all the
+/// selected tracks have it (`AppSyncDBController::getMyTagOnTrack` and
+/// `getMyTagOnTrackFromCache` narrow the first track's tags with
+/// `Array::removeValuesNotIn` for each next one; 7.2.19 arm64 @0x100a62b08,
+/// static analysis). None for no tracks.
+#[must_use]
+pub fn shared_my_tags(conn: &Connection, ids: &[String]) -> Vec<String> {
+    let mut tracks = ids.iter();
+    let Some(first) = tracks.next() else { return Vec::new() };
+    let mut shared = my_tags_of(conn, first);
+    for id in tracks {
+        if shared.is_empty() {
+            break;
+        }
+        let these = my_tags_of(conn, id);
+        shared.retain(|tag| these.contains(tag));
+    }
+    shared
+}
+
 /// The browser's My Tag column uses names, not opaque tag ids.
 pub fn my_tag_names(conn: &Connection, id: &str) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare(
@@ -629,9 +687,14 @@ fn text(r: &rusqlite::Row<'_>, index: usize) -> String {
 /// `DBVersion`), so reading them as `i64` fails on some rows and not others;
 /// whatever type the cell has is read and parsed, the way `rbl-index` does.
 fn number(r: &rusqlite::Row<'_>, index: usize) -> i64 {
-    match r.get::<_, Value>(index).unwrap_or(Value::Null) {
-        Value::Integer(n) => n,
-        Value::Real(f) => real_to_i64(f),
+    number_value(&r.get::<_, Value>(index).unwrap_or(Value::Null))
+}
+
+/// The same tolerant numeric interpretation for an already-read snapshot.
+pub(crate) fn number_value(value: &Value) -> i64 {
+    match value {
+        Value::Integer(n) => *n,
+        Value::Real(f) => real_to_i64(*f),
         Value::Text(s) => s.trim().parse::<f64>().map_or(0, real_to_i64),
         Value::Null | Value::Blob(_) => 0,
     }
@@ -663,6 +726,30 @@ mod tests {
     use super::*;
     use crate::fixture::{self, Shape, track_id};
     use crate::{Library, OpenMode};
+
+    #[test]
+    fn legacy_track_cue_reader_retains_siblings_and_mpeg_words() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdCue (
+                ID TEXT, ContentID TEXT, Kind INTEGER, InMsec INTEGER, OutMsec INTEGER,
+                InMpegFrame INTEGER, OutMpegFrame INTEGER, InMpegAbs INTEGER, OutMpegAbs INTEGER,
+                rb_local_deleted INTEGER
+             );
+             INSERT INTO djmdCue VALUES
+                ('negative', '71', 0, -121, -1, -1, NULL, 3, 4, 0),
+                ('loop', '71', 4, 500, 750, 11, 22, 33, 44, 0),
+                ('deleted', '71', 1, 600, NULL, 1, 2, 3, 4, 1),
+                ('extended', '71', 5, 600, NULL, 1, 2, 3, 4, 0),
+                ('malformed', '71', 1.5, 600, NULL, 1, 2, 3, 4, 0),
+                ('other', '72', 1, 600, NULL, 1, 2, 3, 4, 0);",
+        ).unwrap();
+        assert_eq!(legacy_track_cues(&conn, 71).unwrap(), vec![
+            LegacyTrackCue { kind: 0, in_ms: 0, out_ms: None, mpeg_words: [u32::MAX, 0, 3, 4] },
+            LegacyTrackCue { kind: 4, in_ms: 500, out_ms: Some(750), mpeg_words: [11, 22, 33, 44] },
+        ]);
+        assert_eq!(legacy_track_cues(&conn, 73).unwrap().len(), 0);
+    }
 
     fn open() -> (tempfile::TempDir, Library) {
         let dir = tempfile::tempdir().expect("tempdir");

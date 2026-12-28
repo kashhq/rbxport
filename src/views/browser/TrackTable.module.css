@@ -1,6 +1,10 @@
 /* Geometry and colour come from design/tokens; nothing here is a literal. */
 .browser {
   display: grid;
+  /* The title's playlist select can be as wide as the longest option.
+     Keep the scroller in the pane even when the header wants more room. */
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
   /* The column header lives inside the scroller now, so it is not a row here.
      The middle row is the Track Filter bar, nothing when it is closed. */
   grid-template-rows: calc(var(--s-browser-head-h) + var(--s-browser-head-gap)) auto 1fr;
@@ -10,6 +14,8 @@
   min-height: 0;
   background: var(--c-black);
 }
+
+.browser[data-headless] { grid-template-rows: minmax(0, 1fr); }
 
 /* A file dragged in from outside the app, hovering the list. */
 .browser[data-file-over] {
@@ -30,7 +36,7 @@
   gap: 12px;
 }
 
-.title { margin-right: auto; font-size: var(--f-size-ui); color: var(--c-text); }
+.title { min-width: 0; margin-right: auto; font-size: var(--f-size-ui); color: var(--c-text); }
 
 /* The Track Filter button: an outlined square that goes blue when the bar is
    showing, the glyph white either way. The controls sit together to the
@@ -125,9 +131,38 @@
   height: var(--s-filter-toggle-glyph);
   color: var(--c-filter-text);
 }
+/* The artwork display pattern: rekordbox's two buttons beside the MASTER
+   menu, the same outlined squares as the filter's (its skins draw all three
+   in one 18-unit frame), blue around whichever is chosen. */
+.artworkModes {
+  display: flex;
+  align-items: center;
+  gap: var(--s-artwork-mode-gap);
+  flex: none;
+}
+.artworkModes > .filterToggle { margin-right: 0; }
 /* The capture draws it black with no border of its own, sitting in the
    header row rather than boxed like the tree's own search. */
-.search { flex: 0 1 var(--s-search-w); border: none; }
+.browserHead .search { flex: 0 1 var(--s-search-w); border: none; }
+
+/* Both lists can be narrow independently of the window. Give the title
+   and search field room by tightening the fixed controls first. */
+@container (width < 470px) {
+  .browserHead { gap: 5px; padding-inline: 5px; }
+  .artworkModes { gap: 4px; }
+  .browserHead > .filterToggle { margin-right: 0; }
+  .trafficBox { gap: 2px; }
+  .trafficMaster { width: 52px; }
+}
+
+@container (width < 280px) {
+  .browserHead { gap: 2px; padding-inline: 2px; }
+  /* The master button opens the same menu as the adjoining arrow. */
+  .trafficChevron { display: none; }
+  .artworkModes { gap: 2px; }
+  .browserHead .search { min-width: 54px; }
+  .title { overflow: hidden; }
+}
 
 .colHead {
   display: grid;
@@ -210,6 +245,8 @@
      panel's foot whatever the list's length (9.03.41 PM, 18 tracks). */
   grid-row: 3;
 }
+/* A palette's list is its rows alone, so they have the only row there is. */
+.browser[data-headless] > .scroll { grid-row: 1; }
 
 /* Drawn rather than left to the platform. macOS hides its scrollbars until
    something moves, so a list that is wider and longer than its pane gives no
@@ -309,6 +346,17 @@
 .cell[data-lit],
 .row[data-selected] .cell[data-lit] { background: var(--c-traffic-light); color: var(--c-black); }
 
+/* A played track (#540): its text columns in rekordbox 7.2.19's played
+   green, selected or not. `ListViewer::findTextColour` @0x1003efb70 answers
+   theme colour 0x30000e1 for an unselected played row and #69B900 for a
+   selected one; the dark theme's 0x30000e1 is #69B900 too
+   (`__GLOBAL__sub_I_ColorTheme.cpp`, `__GLOBAL__sub_I_ListViewer.cpp`)
+   [OBS static]. The rating, colour and attribute columns are drawn by their
+   own painters and keep their colours; a lit Traffic Light key keeps its
+   black. */
+.row[data-played] .cell { color: var(--c-played); }
+.row[data-played] .cell[data-lit] { color: var(--c-black); }
+
 .row[data-selected] .cell,
 .row[data-selected] .attr,
 .row[data-selected] .artwork,
@@ -341,13 +389,16 @@
 .colorBall[data-color="Blue"] { background: var(--c-comment-blue); }
 .colorBall[data-color="Purple"] { background: var(--c-comment-purple); }
 
-.attr { display: flex; align-items: center; gap: 8px; }
+.attr { position: relative; display: flex; align-items: center; gap: 8px; }
 .analysed {
   width: 10px;
   height: 10px;
   background: var(--c-icon-on);
   clip-path: polygon(50% 0%, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%);
 }
+/* The Analysis Lock's lock, beside the analysed star in the status column. */
+.analysisLock { flex: none; display: flex; width: 12px; height: 12px; color: var(--c-icon-on); }
+.analysisLock svg { width: 100%; height: 100%; }
 .cue { font-size: var(--f-size-xs); color: var(--c-text-dim); }
 /* rekordbox's [!] for a track whose file is missing, drawn rather than typed
    so it matches at any font. Measured from rekordbox 7.2.14 at 175% (Winrig
@@ -389,13 +440,48 @@
   visibility: hidden;
 }
 .artworkImage[data-state="shown"] { visibility: visible; }
+/* A square cell, the whole artwork's, takes the whole image scaled to fit
+   it: rekordbox's `QuickPreview::paint` draws with a stretch-to-fit placement
+   when the cell is as wide as it is tall, and fills the width from the top
+   otherwise [OBS static, rekordbox 7.2.19 @0x100167060]. */
+.browser[data-artwork="full"] .artworkImage { object-fit: fill; }
+
+/* The whole artwork's Summary column (`ListViewer::paintHybridColumn`): two
+   lines from x 5, the second a size smaller, with the row's spare height
+   shared equally above, between and below them. The second line's BPM is
+   six half-ems of its font wide and the key 43, each 6 from its neighbour,
+   ending 5 from the edge [OBS static, rekordbox 7.2.19]. */
+.summary {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-evenly;
+  padding: 0 5px;
+  line-height: normal;
+}
+.summaryTitle,
+.summaryText {
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.summaryTitle { line-height: 1; }
+.summaryLine {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) calc(3 * (var(--f-size-ui) - 2px)) 43px;
+  grid-template-columns: minmax(0, 1fr) calc(6 * round(down, calc((var(--f-size-ui) - 2px) / 2), 1px)) 43px;
+  column-gap: 6px;
+  font-size: calc(var(--f-size-ui) - 2px);
+  line-height: 1;
+}
 /* Nothing at all while it decodes — not a record that is about to be covered
    by the sleeve anyway. The record comes back only once the image has given
    up. */
 .artwork:has(.artworkImage[data-state="pending"]) > .record { visibility: hidden; }
 
-/* The waveform sits on a measured band 5pt down the row, not centred in it:
-   rekordbox leaves more room below the baseline than above the badges. */
+/* The waveform sits on a band a fifth of the row's height down and as far
+   up from the bottom, as rekordbox's `PreviewComponent::resized` insets it:
+   5pt and 15 high in a 25pt row, twice both in the whole artwork's. The
+   list sets `--s-preview-band-top` from the row height. */
 .preview {
   padding: var(--s-preview-band-top) 3px 0;
   position: relative;
@@ -488,3 +574,16 @@
   outline: 1px solid var(--c-accent);
   outline-offset: -1px;
 }
+
+/* Stock EXPORT loaded-file marker:7x8, retained during pause, replacing CUE.
+   The right status icon is centered at3/4 width with a left analysis icon;
+   otherwise centered alone (ListViewer::drawTrackStatusIcons,7.2.19). */
+.loaded { position: absolute; left: 75%; top: calc((100% - 8px) / 2); transform: translateX(-50%); width: 7px; height: 8px; background: #969696; clip-path: polygon(0 0,100% 50%,0 100%); }
+.loaded[data-alone] { left: 50%; }
+
+.playlistPath { max-width: 100%; border: 0; background: transparent; font: inherit; color: inherit; }
+.playlistPath:disabled { opacity: 1; pointer-events: none; }
+
+/* With Attribute hidden the marker shares the existing title/artwork cell. */
+.cell > .missing { display: inline-block; margin-right: 6px; vertical-align: middle; }
+.artwork > .missing { position: absolute; left: 4px; top: 4px; z-index: 1; box-shadow: 0 0 0 2px var(--c-black); }

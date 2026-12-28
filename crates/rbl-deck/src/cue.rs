@@ -179,6 +179,17 @@ pub(crate) const fn renders_cue(wished: bool, lanes: usize) -> bool {
     wished && lanes >= 4
 }
 
+/// Puts the cue pair on lanes 3–4 of a device buffer whose other lanes the
+/// sink has already written (it silences these two). Called by `sink::build`
+/// after upstream's `write_output_channels`, so that function stays theirs.
+pub(crate) fn write_cue_lanes<T: cpal::SizedSample + cpal::FromSample<f32>>(cue: &[f32], out: &mut [T], lanes: usize) {
+    for (pair, frame) in cue.chunks_exact(2).zip(out.chunks_exact_mut(lanes.max(1))) {
+        for (sample, lane) in pair.iter().zip(frame.iter_mut().skip(2)) {
+            *lane = T::from_sample(*sample);
+        }
+    }
+}
+
 /// `lanes_for` against a real device. Called by `sink::configure`.
 pub(crate) fn widen_for_cue(
     device: &cpal::Device,
@@ -388,5 +399,15 @@ mod tests {
         // Nor is a four-lane range at another rate or format taken.
         assert_eq!(lanes_for(true, 2, F32, 96_000, four_out_card()), 2);
         assert_eq!(lanes_for(true, 2, cpal::SampleFormat::I16, 44_100, four_out_card()), 2);
+    }
+
+    #[test]
+    fn the_cue_pair_lands_on_lanes_three_and_four_and_nowhere_else() {
+        let mut four = [0.1, 0.2, 0.0, 0.0, 0.3, 0.4, 0.0, 0.0];
+        write_cue_lanes(&[0.5, -0.5, 0.25, -0.25], &mut four, 4);
+        assert_eq!(four, [0.1, 0.2, 0.5, -0.5, 0.3, 0.4, 0.25, -0.25]);
+        let mut six = [0.1, 0.2, 0.0, 0.0, 0.0, 0.0];
+        write_cue_lanes(&[0.5, -0.5], &mut six, 6);
+        assert_eq!(six, [0.1, 0.2, 0.5, -0.5, 0.0, 0.0], "lanes past the headphones stay silent");
     }
 }

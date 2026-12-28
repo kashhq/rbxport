@@ -14,6 +14,7 @@
 
 pub mod cache;
 mod category;
+pub mod collate;
 pub mod device;
 pub mod file_time;
 mod filter;
@@ -29,11 +30,11 @@ pub mod xml_export;
 
 pub use category::bpm_bucket;
 pub use filter::{
-    whole_bpm, BpmFilter, Counted, FilterValues, TagCategory, TrackFilter, COLOR_NAMES,
+    whole_bpm, BpmFilter, Counted, FilterValues, TagCategory, TagFilter, TrackFilter,
 };
 pub use load::{
     content_version, load, load_with_cue_reader, reload_cues_of, reload_histories, reload_metadata,
-    reload_playlists, reload_tag_list, LoadStats,
+    read_color_names, reload_playlists, reload_tag_list, LoadStats,
 };
 pub use smart::SmartRule;
 pub use view::{ListTotals, RelatedCriterion, SearchField, SortColumn, TrackSource, View, ViewSpec};
@@ -140,7 +141,7 @@ pub struct Library {
     by_id: OnceLock<HashMap<u64, Row>>,
     /// Rows by a hash of the file path, for the Explorer. Built on the first
     /// folder opened, so a session that never opens one never pays for it.
-    by_path: OnceLock<HashMap<u64, Vec<Row>>>,
+    by_path: OnceLock<Vec<(u64, Row)>>,
     /// When each track's file was created, read from the file system on the
     /// first sort by it ([`file_time`]). A session that never sorts by it
     /// never pays for it.
@@ -188,6 +189,18 @@ pub struct Library {
     /// not change `master.db`, so the snapshot alone would keep opening the
     /// deleted one. Empty for a library without Cloud Library Sync.
     pub(crate) cloud_paths: Vec<(Row, rbl_db::StoredPath)>,
+    /// Sorted sparse row numbers. Foreign non-shared tracks and cloud
+    /// tracks with a recorded download have different missing-file rules.
+    pub(crate) other_device: Vec<Row>,
+    pub(crate) downloaded_here: Vec<Row>,
+    /// Resolved for this session, never persisted in the startup cache.
+    pub(crate) track_paths: rbl_db::TrackPaths,
+
+    /// The eight track colours' names, `djmdColor.Commnt` by `ID - 1`. An
+    /// empty one is the stock name (`rbl_db::COLOR_NAMES`). Not in the
+    /// startup snapshot: eight rows are read fresh on every open
+    /// ([`read_color_names`]).
+    pub(crate) color_names: [String; 8],
 }
 
 // Copy-on-write snapshots keep readers on a consistent set of track columns.
@@ -252,6 +265,10 @@ impl Clone for Library {
             my_tag_bounds: self.my_tag_bounds.clone(),
             my_tag_keys: self.my_tag_keys.clone(),
             cloud_paths: self.cloud_paths.clone(),
+            other_device: self.other_device.clone(),
+            downloaded_here: self.downloaded_here.clone(),
+            track_paths: self.track_paths.clone(),
+            color_names: self.color_names.clone(),
         }
     }
 }
@@ -285,6 +302,11 @@ pub struct Cue {
     /// paints is the complete `rbl_anlz::cue_colour_drawn` desktop palette;
     /// this field stores the raw number so export retains the device colour.
     pub colour: u8,
+    /// A memory cue's own colour, `djmdCue.Color` 0 to 7 (Pink, Red, Orange,
+    /// Yellow, Green, Aqua, Blue, Purple), or `None`: rekordbox 7.2.14 writes
+    /// -1 on a memory cue it creates and older rows carry 255 [OBS chris-win11
+    /// test library, issue #533], and a hot cue's colour is [`Cue::colour`].
+    pub memory_colour: Option<u8>,
 }
 
 /// Every cue, grouped by track and ordered by position within each.
@@ -470,6 +492,17 @@ pub const ATTRIBUTE_FOLDER: u8 = 1;
 /// `Attribute` of an intelligent playlist.
 pub const ATTRIBUTE_SMART: u8 = 4;
 
+/// `djmdContent.Analysed` bit 0x80: rekordbox's Analysis Lock.
+pub const ANALYSIS_LOCK: u8 = 0x80;
+
+/// What `Library::analysed` stores for a raw `djmdContent.Analysed`: 1 when
+/// it is non-zero (the lock alone counts as analysed, as it always has), plus
+/// the lock bit. The other bits, which are not all understood, are dropped.
+#[must_use]
+pub fn analysed_byte(raw: i64) -> u8 {
+    u8::from(raw != 0) | if raw & i64::from(ANALYSIS_LOCK) != 0 { ANALYSIS_LOCK } else { 0 }
+}
+
 impl Library {
     /// Rewrites every audio path in place.
     ///
@@ -489,6 +522,48 @@ impl Library {
         self.forget_file_created();
     }
 
+    fn cloud_row(&self, row: Row) -> Option<&rbl_db::StoredPath> {
+        let at = self.cloud_paths.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        self.cloud_paths.get(at).map(|(_, stored)| stored)
+    }
+
+    /// Re-resolving a shared link can mask a changed provider location
+    /// when both versions use the same local original.
+    pub fn same_location_as(&self, row: Row, other: &Self, other_row: Row) -> bool {
+        self.folder_path.get(row as usize) == other.folder_path.get(other_row as usize)
+            && self.cloud_row(row) == other.cloud_row(other_row)
+    }
+
+    /// Check a newly read link against the indexed one before a destructive
+    /// edit. A shared link can change even when its original path stays put.
+    pub fn matches_location(&self, row: Row, stored: &rbl_db::StoredPath, resolved: &str) -> bool {
+        match self.cloud_row(row) {
+            Some(original) => original == stored && self.effective_path(row) == resolved,
+            None => stored.content_link & rbl_db::track_path::CLOUD_SHARED == 0
+                && (stored.device_id.is_empty() || self.track_paths.is_own_device(stored))
+                && self.folder_path.get(row as usize) == resolved,
+        }
+    }
+
+    /// Recheck cloud copies without opening the media. Local rows borrow
+    /// the indexed path, so scanning an ordinary collection allocates nothing.
+    pub fn effective_path(&self, row: Row) -> std::borrow::Cow<'_, str> {
+        match self.cloud_row(row) {
+            Some(stored) => std::borrow::Cow::Owned(self.track_paths.resolve(stored)),
+            None => std::borrow::Cow::Borrowed(self.folder_path.get(row as usize)),
+        }
+    }
+
+    /// [OBS 7.2.11 macOS arm64] `DatabaseMediator::getMissingTrack`
+    /// @0x101a04874 skips other-device rows and `enableCloudDownload()`
+    /// (the shared, downloadable, not-downloaded flag combination).
+    pub fn expects_local_file(&self, row: Row) -> bool {
+        let Some(stored) = self.cloud_row(row) else {
+            return self.other_device.binary_search(&row).is_err();
+        };
+        self.track_paths.expects_local_file(stored, self.downloaded_here.binary_search(&row).is_ok())
+    }
+
     /// Looks again for the file of every cloud-shared track, as rekordbox
     /// does each time it uses one (`DatabaseMediator::
     /// checkAndUpdateCloudFilePath`, see `rbl_db::track_path`), and points
@@ -496,6 +571,7 @@ impl Library {
     /// snapshot, whose paths were resolved against the files that existed
     /// when it was built. Returns how many rows changed.
     pub fn recheck_cloud_paths(&mut self, paths: &rbl_db::TrackPaths) -> usize {
+        self.track_paths = paths.clone();
         let changed: HashMap<usize, String> = self
             .cloud_paths
             .iter()
@@ -570,6 +646,53 @@ impl Library {
         self.row_by_id().get(&id).copied()
     }
 
+    /// The playlist indices that contain a track, ordinary and intelligent.
+    ///
+    /// Folders are excluded: they hold playlists, not tracks. Intelligent
+    /// playlists are tested one row at a time, so a track that matches their
+    /// rule counts; the cost of a call is one pass over the playlists'
+    /// member lists and one evaluation of each rule's conditions, never
+    /// one whole-library evaluation per intelligent playlist.
+    pub fn playlists_containing(&self, row: Row) -> Vec<usize> {
+        let playlists = self.playlists();
+        let today = crate::smart::Date::today();
+        let mut out = Vec::new();
+        for index in 0..playlists.len() {
+            if playlists.is_folder(index) {
+                continue;
+            }
+            let contains = if playlists.is_smart(index) {
+                playlists
+                    .smart_rule(index)
+                    .is_some_and(|rule| rule.admits(self, row, &today))
+            } else {
+                playlists
+                    .members
+                    .get(index)
+                    .is_some_and(|members| members.contains(&row))
+            };
+            if contains {
+                out.push(index);
+            }
+        }
+        out
+    }
+
+    /// The history session indices that contain a track.
+    ///
+    /// Folders (a year or a month) are excluded: they group sessions and hold
+    /// no plays of their own. A session that played the track twice is listed
+    /// once.
+    pub fn histories_containing(&self, row: Row) -> Vec<usize> {
+        let histories = self.histories();
+        (0..histories.len())
+            .filter(|&index| {
+                !histories.is_folder(index)
+                    && histories.members.get(index).is_some_and(|members| members.contains(&row))
+            })
+            .collect()
+    }
+
     /// A track's cues, ordered by position.
     ///
     /// A copy, because the table is behind a lock and a track's cues are a
@@ -603,6 +726,15 @@ impl Library {
         let wanted: u64 = display_id.parse().ok()?;
         let row = *self.row_by_id().get(&wanted)?;
         Some(self.artwork_path.get(row as usize))
+    }
+
+    /// Resolve for actual playback. A provider or local copy may have
+    /// appeared or disappeared since this index was built.
+    pub fn current_audio_path_of(&self, display_id: &str) -> Option<std::path::PathBuf> {
+        if let Some(loose) = display_id.strip_prefix(folder::LOOSE_PREFIX) {
+            return Some(std::path::PathBuf::from(loose));
+        }
+        self.row_of(display_id).map(|row| std::path::PathBuf::from(self.effective_path(row).into_owned()))
     }
 
     /// The absolute path of a track's audio, by its display id.
@@ -640,6 +772,34 @@ impl Library {
 
     pub(crate) fn set_my_tags(&mut self, tags: Vec<TagCategory>) {
         self.my_tags = tags;
+    }
+
+    /// What the library calls track colour `id` (1 to 8): its own name, or
+    /// the stock one where it has none. Empty for 0 (No Color) and anything
+    /// outside the eight.
+    #[must_use]
+    pub fn color_name(&self, id: u32) -> &str {
+        let Some(at) = usize::try_from(id).ok().and_then(|id| id.checked_sub(1)) else {
+            return "";
+        };
+        match (self.color_names.get(at), rbl_db::COLOR_NAMES.get(at)) {
+            (Some(own), _) if !own.is_empty() => own,
+            (_, Some(stock)) => stock,
+            _ => "",
+        }
+    }
+
+    /// The eight colours' names, 1 to 8, as [`Library::color_name`] reads
+    /// each.
+    #[must_use]
+    pub fn color_names(&self) -> [&str; 8] {
+        std::array::from_fn(|at| self.color_name(u32::try_from(at + 1).unwrap_or(0)))
+    }
+
+    /// Replaces the colour names: a startup served from the snapshot reads
+    /// them from the database, as [`read_color_names`] does.
+    pub fn set_color_names(&mut self, names: [String; 8]) {
+        self.color_names = names;
     }
 
     /// The My Tag ids on row `row`, as [`smart::my_tag_key`] reads them.
@@ -740,6 +900,19 @@ impl Library {
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// The Analysis Lock: bit 0x80 of `djmdContent.Analysed`, which
+    /// `analysed` keeps beside the 0/1 analysed mark (see [`analysed_byte`]).
+    #[must_use]
+    pub fn analysis_locked(&self, index: usize) -> bool {
+        self.analysed.get(index).is_some_and(|&byte| byte & ANALYSIS_LOCK != 0)
+    }
+
+    /// The row's analysed mark alone, 0 or 1, without the lock bit.
+    #[must_use]
+    pub fn analysed_mark(&self, index: usize) -> u8 {
+        self.analysed.get(index).copied().unwrap_or(0) & 1
     }
 
     /// Collection rows rekordbox has not analysed, in library order from row

@@ -59,6 +59,16 @@ it("refreshes the loaded grid and BPM after analysis without reloading the track
   act(() => root.render(null));
   expect(stop).toHaveBeenCalledTimes(1);
 });
+it("reads the registered grid when a collection row still has an old analysis flag", async () => {
+  const row = { ...track, id: "42", analysed: 0 };
+  act(() => root.render(<Probe row={row} />));
+  await settle();
+  expect(gridState).toHaveBeenCalledWith("42", undefined);
+  expect(trackBeats).toHaveBeenCalledWith("42", undefined);
+  expect(latest.state?.beats).toBe(1);
+  expect(Array.from(latest.grid.times)).toEqual([467]);
+});
+
 it("does not let a pre-analysis read overwrite the refreshed grid", async () => {
   let resolveOld!: (value: Uint8Array) => void;
   trackBeats.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));
@@ -87,4 +97,63 @@ it("names the track its grid was read for, so a switch is not taken for the new 
   resolveNext(bytes(0));
   await settle();
   expect(latest.gridTrackId).toBe("next");
+});
+
+it("reads grid bytes and state from the loaded device row when audio is shared", async () => {
+  const source = { path: "/Volumes/TEST", format: "oneLibrary" as const, trackId: 9 };
+  const row = { ...track, id: "file:/Volumes/TEST/a.mp3", deviceSource: source };
+  act(() => root.render(<Probe row={row} />));
+  await settle();
+  expect(trackBeats).toHaveBeenLastCalledWith(row.id, source);
+  expect(gridState).toHaveBeenLastCalledWith(row.id, source);
+  const other = { ...row, deviceSource: { ...source, format: "deviceLibrary" as const, trackId: 1 } };
+  act(() => root.render(<Probe row={other} />));
+  await settle();
+  expect(trackBeats).toHaveBeenLastCalledWith(row.id, other.deviceSource);
+  expect(gridState).toHaveBeenLastCalledWith(row.id, other.deviceSource);
+});
+
+it("withholds the old grid while the same audio switches to another device source", async () => {
+  const first = { ...track, id: "file:/Volumes/TEST/a.mp3", deviceSource: { path: "/Volumes/TEST", format: "deviceLibrary" as const, trackId: 1 } };
+  act(() => root.render(<Probe row={first} />));
+  await settle();
+  expect(latest.state).not.toBeNull();
+  expect(latest.gridTrackId).toBe(first.id);
+  expect(Array.from(latest.grid.times)).toEqual([467]);
+
+  let resolveNext!: (value: Uint8Array) => void;
+  trackBeats.mockReturnValueOnce(new Promise((resolve) => { resolveNext = resolve; }));
+  const next = { ...first, deviceSource: { ...first.deviceSource, format: "oneLibrary" as const, trackId: 9 } };
+  act(() => root.render(<Probe row={next} />));
+  await settle();
+  expect(latest.state).toBeNull();
+  expect(latest.gridTrackId).toBeNull();
+  expect(Array.from(latest.grid.times)).toEqual([]);
+
+  resolveNext(bytes(100, 17400));
+  await settle();
+  expect(latest.gridTrackId).toBe(next.id);
+  expect(Array.from(latest.grid.times)).toEqual([100]);
+});
+
+it("does not confuse pipe characters in device paths with source field boundaries", async () => {
+  // Both paths are below their respective mounts. Their pipe-joined keys
+  // used to collide, leaving the first source editable during the new read.
+  const first = { ...track, id: "file:/Volumes/A/b.mp3|/Volumes/A/Y.mp3|/Volumes/A/b.mp3",
+    deviceSource: { path: "/Volumes/A", format: "deviceLibrary" as const, trackId: 7 } };
+  const second = { ...track, id: "file:/Volumes/A/b.mp3|/Volumes/A/Y.mp3",
+    deviceSource: { path: "/Volumes/A/b.mp3|/Volumes/A", format: "deviceLibrary" as const, trackId: 7 } };
+  act(() => root.render(<Probe row={first} />)); await settle();
+  expect(latest.state).not.toBeNull();
+  trackBeats.mockReturnValueOnce(new Promise(() => {}));
+  act(() => root.render(<Probe row={second} />));
+  expect(latest.state).toBeNull();
+});
+
+it("disables a source that disappeared instead of leaving an editable stale grid", async () => {
+  trackBeats.mockRejectedValue(new Error("device row disappeared"));
+  gridState.mockRejectedValue(new Error("device row disappeared"));
+  act(() => root.render(<Probe />)); await settle(); await settle();
+  expect(latest.state).toBeNull();
+  expect(latest.grid.times.length).toBe(0);
 });

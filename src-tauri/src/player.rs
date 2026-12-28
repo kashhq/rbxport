@@ -13,7 +13,7 @@
 //! the interface would still have to interpolate to draw a smooth playhead.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rbl_deck::{Deck, DeckEvent, Engine, Render, Sink, StreamWish};
@@ -29,6 +29,11 @@ const METER_TICK: Duration = Duration::from_millis(33);
 
 /// Meter ticks to a deck tick, so both come off one thread.
 const TICKS_PER_DECK_TICK: u32 = 3;
+
+/// The shortest gap between two rebuilds after the output was lost. A device
+/// that keeps reporting itself lost the moment it is opened would otherwise
+/// be reopened on every command; inside this window the held engine is kept.
+const RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
 
 /// One deck in a tick.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -153,12 +158,16 @@ pub type SinkOpener =
 /// Holds the engine, which is not built until something is played.
 pub struct Player {
     pub(crate) loaded_tracks: Mutex<std::collections::HashMap<Deck, String>>,
+    /// At most one exact resolved source receipt per deck, checked against its installed load ID.
+    pub(crate) loaded_sources: Mutex<std::collections::HashMap<Deck, (u64, String, std::path::PathBuf)>>,
     engine: Mutex<Option<Arc<Engine>>>,
     /// How the engine's output is opened: the audio device in the app, and a
     /// sink the test pulls by hand in its tests.
     open_sink: SinkOpener,
     /// Whether a ticker is already running, so play does not start a second.
     ticking: std::sync::atomic::AtomicBool,
+    /// A delivery request must survive the idle ticker's final snapshot.
+    tick_requests: std::sync::atomic::AtomicU64,
     /// The output the engine should open, as an id from `rbl_deck`.
     ///
     /// `None` is the system default. Changing it drops the engine so the next
@@ -183,6 +192,8 @@ pub struct Player {
     /// The browser's preview player is a second engine and keeps quiet: its
     /// deck A is not the player's deck A.
     emits_deck_events: bool,
+    /// When the engine was last rebuilt because its output was lost.
+    last_recovery: Mutex<Option<Instant>>,
 }
 
 impl Default for Player {
@@ -202,7 +213,9 @@ impl Player {
             master_level: Mutex::new(1.0),
             open_sink,
             ticking: std::sync::atomic::AtomicBool::new(false),
+            tick_requests: std::sync::atomic::AtomicU64::new(0),
             loaded_tracks: Mutex::new(std::collections::HashMap::new()),
+            loaded_sources: Mutex::new(std::collections::HashMap::new()),
             device: Mutex::new(None),
             wish: Mutex::new(StreamWish::default()),
             metronome: Mutex::new((rbl_deck::ClickSound::Two, rbl_deck::ClickVolume::Large)),
@@ -213,6 +226,7 @@ impl Player {
                 release_ms: rbl_deck::DEFAULT_RELEASE_MS,
             }),
             emits_deck_events: true,
+            last_recovery: Mutex::new(None),
         }
     }
 
@@ -239,12 +253,32 @@ impl Player {
     /// The engine, opening the audio device on first use.
     ///
     /// Opening it is what makes noise possible, so it happens when a deck is
-    /// asked to do something and not before. The stream itself stays paused
-    /// until something plays.
+    /// asked to do something and not before. From then on the stream runs on
+    /// silence while nothing plays, as rekordbox's does, so a USB DAC that
+    /// mutes when its stream stops does not fade the next Play in.
+    ///
+    /// An engine whose output was lost — the default device changed, a
+    /// Bluetooth route or rate was renegotiated — is bound to a stream that
+    /// will not come back, and selecting the same device again is a no-op. So
+    /// it is dropped and rebuilt here, with the same device and settings, and
+    /// the interface is told to reload its decks as it is for a device change.
+    /// An underrun is not a loss, and a rebuild is held off for
+    /// `RECOVERY_BACKOFF` after the last one so a device that is lost again at
+    /// once cannot make this a loop.
     pub fn engine<R: Runtime>(&self, app: &AppHandle<R>) -> AppResult<Arc<Engine>> {
         let mut held = self.engine.lock();
+        let mut recovered = false;
         if let Some(engine) = held.as_ref() {
-            return Ok(Arc::clone(engine));
+            if !engine.sink_lost() || !self.recovery_due() {
+                return Ok(Arc::clone(engine));
+            }
+            tracing::warn!("the audio output was lost; reopening it");
+            // Dropped, not stopped: whatever was playing was on the dead
+            // stream. A clone held by a command in flight keeps the old
+            // engine alive only until that command returns.
+            held.take();
+            *self.last_recovery.lock() = Some(Instant::now());
+            recovered = true;
         }
         let handle = app.clone();
         let emits = self.emits_deck_events;
@@ -267,7 +301,16 @@ impl Player {
         engine.metronome().set_volume(volume);
         let engine = Arc::new(engine);
         *held = Some(Arc::clone(&engine));
+        drop(held);
+        if recovered {
+            let _ = app.emit("deck:reset", ());
+        }
         Ok(engine)
+    }
+
+    /// Whether enough time has passed since the last loss rebuild.
+    fn recovery_due(&self) -> bool {
+        self.last_recovery.lock().is_none_or(|at| at.elapsed() >= RECOVERY_BACKOFF)
     }
 
     /// Retain the level when an output-device change rebuilds the engine.
@@ -403,6 +446,7 @@ fn emit_deck_event<R: Runtime>(app: &AppHandle<R>, event: &DeckEvent) {
 /// Playing or beginning a drag starts it again.
 pub fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
     let player = app.state::<Arc<Player>>();
+    player.tick_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if player.ticking().swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -413,6 +457,7 @@ pub fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
     let spawned = std::thread::Builder::new().name("rbl-deck-tick".to_owned()).spawn(move || {
         let mut since_deck_tick = 0_u32;
         let mut silent_ticks = 0_u32;
+        let mut reported_request = handle.state::<Arc<Player>>().tick_requests.load(std::sync::atomic::Ordering::SeqCst);
         loop {
             std::thread::sleep(METER_TICK);
             let player = handle.state::<Arc<Player>>();
@@ -433,6 +478,11 @@ pub fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
                 continue;
             }
             since_deck_tick = 0;
+            let request = player.tick_requests.load(std::sync::atomic::Ordering::SeqCst);
+            if request != reported_request {
+                silent_ticks = 0;
+                reported_request = request;
+            }
             let snapshot = engine.snapshot();
             // The peaks were taken and cleared above, so the deck tick carries
             // what this pass read rather than an empty meter.
@@ -453,9 +503,11 @@ pub fn start_ticker<R: Runtime>(app: &AppHandle<R>) {
         }
         let player = handle.state::<Arc<Player>>();
         player.ticking().store(false, std::sync::atomic::Ordering::SeqCst);
-        // A play or scrub can start between the idle check and releasing the
-        // ticker flag. Its start request saw us still running; hand it off now.
-        if player.opened().is_some_and(|engine| engine.any_sounding()) {
+        // A command can arrive after the final snapshot but before the flag
+        // is released. A paused move makes no sound, so its unreported request
+        // must also hand off to a fresh ticker.
+        if player.tick_requests.load(std::sync::atomic::Ordering::SeqCst) != reported_request
+            || player.opened().is_some_and(|engine| engine.any_sounding()) {
             start_ticker(&handle);
         }
     });

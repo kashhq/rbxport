@@ -18,6 +18,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeckId, EqBand } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
+import { crossfaderAirReporter } from "@/lib/syncMaster";
 import { keyMap } from "@/lib/keyPresets";
 import { detectPlatform, dispatchBinding, eqKillBand } from "@/lib/shortcuts";
 import { runCommand, type CommandInput } from "@/lib/commands";
@@ -43,6 +44,28 @@ const KNOB_TRAVEL = 120;
  */
 const DETENT = 3;
 
+/**
+ * Puts a deck's channel back to flat in the engine: unity trim, no band
+ * killed.
+ *
+ * The strip holds what it draws, and the engine outlives it, so the two only
+ * agree if the strip says so whenever it comes or goes. rekordbox 7.2.19 does
+ * the same on a layout change: `djplay::PlayCuePanel::notifyChangeLayoutExport`
+ * @0x100012b40 calls `reset3BandEQ` @0x100012900, which sets all three bands
+ * of both channels back to centre in the engine and redraws the buttons from
+ * it (#602). Leaving a kill behind played the band cut after a trip through
+ * 1 PLAYER, under a strip that drew it unlit.
+ */
+function flatten(deck: DeckId) {
+  void (async () => {
+    const backend = await getBackend();
+    await Promise.all([
+      backend.setChannelTrim(deck, 1),
+      ...BANDS.map((band) => backend.setChannelKill(deck, band.id, false)),
+    ]);
+  })().catch(() => {});
+}
+
 /** Trim as a dB reading, which is what the strip prints above the knob. */
 function trimLabel(trim: number): string {
   if (trim <= 0) return "-∞dB";
@@ -52,15 +75,26 @@ function trimLabel(trim: number): string {
 
 /** One deck's half of the strip: the gain block and the three kill buttons. */
 const Channel = memo(function Channel({
-  deck, flipped,
+  deck, flipped, onTrimMute,
 }: {
   deck: DeckId;
+  onTrimMute?: ((deck: DeckId, muted: boolean) => void) | undefined;
   /** Deck B's half is the mirror of deck A's, as the capture has it. */
   flipped?: boolean;
 }) {
   const [trim, setTrim] = useState(1);
   const [killed, setKilled] = useState<ReadonlySet<EqBand>>(() => new Set());
   const drag = useRef<{ y: number; from: number } | null>(null);
+
+  // The strip starts flat, so the engine has to as well; and it is left flat,
+  // because the layouts without a strip have nothing to show a kill with.
+  useEffect(() => {
+    flatten(deck);
+    return () => flatten(deck);
+  }, [deck]);
+  const muted = trim === 0;
+  useEffect(() => { onTrimMute?.(deck, muted); }, [deck, muted, onTrimMute]);
+  useEffect(() => () => onTrimMute?.(deck, false), [deck, onTrimMute]);
 
   const send = useCallback(
     (next: number) => {
@@ -198,11 +232,13 @@ const Channel = memo(function Channel({
 export interface MixerStripProps {
   /** Told, so the app can keep the fader across a layout change. */
   onCrossfade?: (position: number) => void;
+  onOffAirChange?: (deck: DeckId | null) => void;
+  onTrimMute?: (deck: DeckId, muted: boolean) => void;
   /** Where the fader starts: 0 is deck A alone, 1 is deck B alone. */
   crossfade?: number;
 }
 
-export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
+export function MixerStrip({ crossfade = 0.5, onCrossfade, onOffAirChange, onTrimMute }: MixerStripProps) {
   const [at, setAt] = useState(crossfade);
   const track = useRef<HTMLDivElement>(null);
 
@@ -214,6 +250,29 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
     onCrossfade?.(at);
   }, [at, onCrossfade]);
 
+  const position = useRef(crossfade);
+  const air = useMemo(() => onOffAirChange && crossfaderAirReporter(onOffAirChange), [onOffAirChange]);
+  useEffect(() => {
+    air?.move(position.current);
+    return () => air?.reset();
+  }, [air]);
+  const changePosition = useCallback((next: number) => {
+    if (position.current === next) return;
+    position.current = next;
+    // A control move cancels an endpoint hold before React commits its repaint.
+    air?.move(next);
+    setAt(next);
+  }, [air]);
+
+  // Gone with the strip, for the same reason the channels flatten: a fader
+  // left at B would keep deck A silent in a layout with no fader to move.
+  useEffect(() => () => {
+    void (async () => {
+      const backend = await getBackend();
+      await backend.setCrossfade(0.5);
+    })().catch(() => {});
+  }, []);
+
   const move = useCallback((clientY: number) => {
     const box = track.current?.getBoundingClientRect();
     if (!box || box.height === 0) return;
@@ -221,12 +280,12 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
     const clamped = Math.min(Math.max(raw, 0), 1);
     // The detent, in the fader's own units.
     const snap = DETENT / box.height;
-    setAt(Math.abs(clamped - 0.5) < snap ? 0.5 : clamped);
-  }, []);
+    changePosition(Math.abs(clamped - 0.5) < snap ? 0.5 : clamped);
+  }, [changePosition]);
 
   return (
     <div className={styles.strip} role="group" aria-label="Mixer">
-      <Channel deck="a" />
+      <Channel deck="a" onTrimMute={onTrimMute} />
       <div className={styles.fader}>
         <span className={styles.deckLabel}>A</span>
         <div
@@ -248,17 +307,17 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
             if (event.buttons === 0) return;
             move(event.clientY);
           }}
-          onDoubleClick={() => setAt(0.5)}
+          onDoubleClick={() => changePosition(0.5)}
           onKeyDown={(event) => {
-            if (event.key === "ArrowUp") setAt((v) => Math.max(v - 0.05, 0));
-            if (event.key === "ArrowDown") setAt((v) => Math.min(v + 0.05, 1));
+            if (event.key === "ArrowUp") changePosition(Math.max(position.current - 0.05, 0));
+            if (event.key === "ArrowDown") changePosition(Math.min(position.current + 0.05, 1));
           }}
         >
           <span className={styles.faderHandle} style={{ top: `${at * 100}%` }} aria-hidden />
         </div>
         <span className={styles.deckLabel}>B</span>
       </div>
-      <Channel deck="b" flipped />
+      <Channel deck="b" flipped onTrimMute={onTrimMute} />
     </div>
   );
 }

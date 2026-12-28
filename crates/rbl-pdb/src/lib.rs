@@ -42,8 +42,10 @@ pub enum PageType {
     PlaylistEntries,
     Artwork,
     Columns,
-    HistoryPlaylists,
-    HistoryEntries,
+    /// Type 17: the browse categories a player shows. See [`rows::category_row`].
+    Categories,
+    /// Type 18: the sort options a player offers. See [`rows::sort_row`].
+    Sorts,
     /// Type 19: the device name, track count, date and Device Library
     /// background colour. See [`rows::PdbProperty`].
     Property,
@@ -64,8 +66,8 @@ impl PageType {
             8 => Self::PlaylistEntries,
             13 => Self::Artwork,
             16 => Self::Columns,
-            17 => Self::HistoryPlaylists,
-            18 => Self::HistoryEntries,
+            17 => Self::Categories,
+            18 => Self::Sorts,
             19 => Self::Property,
             other => Self::Other(other),
         }
@@ -84,8 +86,8 @@ impl PageType {
             Self::PlaylistEntries => "playlist_entries".into(),
             Self::Artwork => "artwork".into(),
             Self::Columns => "columns".into(),
-            Self::HistoryPlaylists => "history_playlists".into(),
-            Self::HistoryEntries => "history_entries".into(),
+            Self::Categories => "categories".into(),
+            Self::Sorts => "sorts".into(),
             Self::Property => "property".into(),
             Self::Other(v) => format!("unknown_{v}"),
         }
@@ -212,11 +214,16 @@ impl<'a> Pdb<'a> {
             let num_rows = row_index_len(p);
 
             if is_data_page && num_rows > 0 {
-                let groups = (num_rows - 1) / 16 + 1;
+                let groups = num_rows.div_ceil(16) as usize;
+                let page_size = self.page_size as usize;
+                // A damaged index length must never move the footer into the header or past it.
+                if groups * 0x24 > page_size - PAGE_HEADER_LEN {
+                    break;
+                }
                 for group in 0..groups {
                     // Groups build backwards from the end of the page.
-                    let base = self.page_size as usize - (group as usize * 0x24);
-                    let flags_at = page + base.wrapping_sub(4);
+                    let base = page_size - group * 0x24;
+                    let flags_at = page + base - 4;
                     let present = u2(self.bytes, flags_at);
                     let in_group =
                         if group < groups - 1 { 16 } else { (num_rows - 1) % 16 + 1 };
@@ -224,7 +231,7 @@ impl<'a> Pdb<'a> {
                         if present & (1 << row) == 0 {
                             continue; // deleted: index entry survives, data does not
                         }
-                        let ofs_at = page + base.wrapping_sub(6 + 2 * row as usize);
+                        let ofs_at = page + base - (6 + 2 * row as usize);
                         let row_offset = u2(self.bytes, ofs_at) as usize;
                         let absolute = page + PAGE_HEADER_LEN + row_offset;
                         if absolute < self.bytes.len() {
@@ -341,6 +348,7 @@ pub struct NamedRow {
 /// The subset of a track row the application uses.
 #[derive(Debug, Clone, Default)]
 pub struct TrackRow {
+    pub audio_file_type: u16,
     pub hot_cue_auto_load: bool,
     pub sample_depth: u16,
     pub disc_number: u16,
@@ -367,6 +375,9 @@ pub struct TrackRow {
     /// left them blank.
     pub master_content_id: u32,
     pub master_db_id: u32,
+    /// `CONTENTLINK` (0x04), the same value as `exportLibrary.db`'s
+    /// `content.contentLink` [OBS #640: `0xc0700` on a rekordbox 7 stick].
+    pub content_link: u32,
     pub track_number: u32,
     pub play_count: u16,
     pub title: String,
@@ -374,7 +385,9 @@ pub struct TrackRow {
     pub file_path: String,
     pub filename: String,
     pub analyze_path: String,
+    /// Slot 15, or slot 10 on a stick an older rbxport wrote.
     pub date_added: String,
+    pub date_created: String,
     pub release_date: String,
     pub comment: String,
 }
@@ -413,9 +426,39 @@ impl Pdb<'_> {
         self.table(PageType::Other(11)).map(|t| self.simple_named(t, 0, 4)).unwrap_or_default()
     }
     pub fn played_history_entries(&self) -> Vec<PlaylistEntry> {
-        self.table(PageType::Other(12)).map(|t| self.rows(t).into_iter().map(|r| PlaylistEntry {
+        let mut entries: Vec<_> = self.table(PageType::Other(12)).map(|t| self.rows(t).into_iter().map(|r| PlaylistEntry {
             track_id: self.u4_at(r,0), playlist_id: self.u4_at(r,4), entry_index: self.u4_at(r,8),
-        }).collect()).unwrap_or_default()
+        }).collect()).unwrap_or_default();
+        // SEQ is INT16 at 0x08; ONAIR at 0x0a is not part of the order.
+        // Earlier RBXport writers used the entire word. Only an oversized
+        // history with the complete unique raw sequence 1..N establishes
+        // that old representation. An identical stock byte pattern cannot
+        // be distinguished; partial/ambiguous sequences use the normal field.
+        let mut wide = BTreeMap::new();
+        if entries.len() > usize::from(u16::MAX) {
+            let mut counts = BTreeMap::<u32, usize>::new();
+            for entry in &entries { *counts.entry(entry.playlist_id).or_default() += 1; }
+            for (id, count) in counts {
+                if count > usize::from(u16::MAX) && u32::try_from(count).is_ok() {
+                    wide.insert(id, (vec![false; count], true));
+                }
+            }
+            for entry in &entries {
+                let Some((seen, valid)) = wide.get_mut(&entry.playlist_id) else { continue };
+                if !*valid { continue; }
+                let index = entry.entry_index.checked_sub(1).and_then(|n| usize::try_from(n).ok());
+                match index.and_then(|i| seen.get_mut(i)) {
+                    Some(slot) if !*slot => *slot = true,
+                    _ => *valid = false,
+                }
+            }
+        }
+        for entry in &mut entries {
+            if !wide.get(&entry.playlist_id).is_some_and(|(_, valid)| *valid) {
+                entry.entry_index &= u32::from(u16::MAX);
+            }
+        }
+        entries
     }
 
     /// Decodes a name table, dispatching on its layout.
@@ -434,23 +477,11 @@ impl Pdb<'_> {
                     name: self.string_at(row.offset + 8),
                 })
                 .collect(),
-            // Artists and albums point at their name by offset, and artists use
-            // a two-byte offset when the subtype says the name is far away.
+            // Artists and albums point at their name by offset.
             PageType::Artists => self
                 .rows(table)
                 .into_iter()
-                .map(|row| {
-                    let subtype = self.u2_at(row, 0);
-                    let ofs = if subtype == 0x64 {
-                        self.u2_at(row, 0x0a) as usize
-                    } else {
-                        usize::from(self.u1_at(row, 0x09))
-                    };
-                    NamedRow {
-                        id: self.u4_at(row, 4),
-                        name: if ofs == 0 { String::new() } else { self.string_at(row.offset + ofs) },
-                    }
-                })
+                .map(|row| NamedRow { id: self.u4_at(row, 4), name: self.artist_name(row) })
                 .collect(),
             PageType::Albums => self
                 .rows(table)
@@ -472,7 +503,8 @@ impl Pdb<'_> {
     /// Fixed fields occupy 0x00..0x5e; the 21 string offsets follow at 0x5e.
     pub fn track_rows(&self, table: &TableRef) -> Vec<TrackRow> {
         // Slot numbers from the spec's `ofs_strings` index.
-        const DATE_ADDED: usize = 10;
+        const DATE_ADDED: usize = rows::slot::DATE_ADDED;
+        const DATE_CREATED: usize = rows::slot::DATE_CREATED;
         const RELEASE_DATE: usize = 11;
         const ANALYZE_PATH: usize = 14;
         const COMMENT: usize = 16;
@@ -485,6 +517,7 @@ impl Pdb<'_> {
             .map(|row| {
                 let text = |slot: usize| self.string_ref(row, 0x5e + slot * 2);
                 TrackRow {
+                    audio_file_type: self.u2_at(row, 0x5a),
                     hot_cue_auto_load: text(7) == "ON",
                     sample_depth: self.u2_at(row, 0x52),
                     disc_number: self.u2_at(row, 0x4c),
@@ -492,6 +525,7 @@ impl Pdb<'_> {
                     file_size: self.u4_at(row, 0x10),
                     master_content_id: self.u4_at(row, 0x14),
                     master_db_id: self.u4_at(row, 0x18),
+                    content_link: self.u4_at(row, 0x04),
                     artwork_id: self.u4_at(row, 0x1c),
                     key_id: self.u4_at(row, 0x20),
                     label_id: self.u4_at(row, 0x28),
@@ -507,7 +541,10 @@ impl Pdb<'_> {
                     duration_sec: self.u2_at(row, 0x54),
                     color_id: self.u1_at(row, 0x58),
                     rating: self.u1_at(row, 0x59),
-                    date_added: text(DATE_ADDED),
+                    // rbxport before #637 wrote the date added to slot 10 and
+                    // left slot 15 empty; rekordbox always fills slot 15.
+                    date_added: Some(text(DATE_ADDED)).filter(|d| !d.is_empty()).unwrap_or_else(|| text(DATE_CREATED)),
+                    date_created: text(DATE_CREATED),
                     release_date: text(RELEASE_DATE),
                     analyze_path: text(ANALYZE_PATH),
                     comment: text(COMMENT),
@@ -577,6 +614,41 @@ impl Pdb<'_> {
             created_date: self.string_at(date_at),
             background_color: self.u1_at(row, rows::PROPERTY_COLOR_AT),
         })
+    }
+
+    /// An artist row's name.
+    ///
+    /// After the id, at `0x08`, every artist row holds a `DeviceSQL` string,
+    /// then the name's offset, then the name. rbxport and rekordbox 7.2
+    /// leave that first string empty (`0x03`), so the offset sits at `0x09`
+    /// [OBS]. rekordbox 7.3 fills it with a copy of the name when it
+    /// rewrites the artist table of a stick it has merged, which moves the
+    /// offset behind the copy: `09 'Alx' 0d 09 'Alx'` and
+    /// `11 'RBX Lab' 11 11 'RBX Lab'` [OBS 7.3.0.0379, phase 14]. rekordbox
+    /// shows the string the offset points at: with the second copy edited
+    /// it showed the edit, and with the offset aimed at the first copy it
+    /// showed an empty artist [OBS].
+    ///
+    /// Subtype `0x64` holds the offset as a `u16` on the next even row
+    /// offset: `0x0a` behind an empty first string [OBS], and `0x110`
+    /// behind a 260-character name in the long form, `40 08 01 00`, where
+    /// rekordbox 7.3 wrote `14 01 00 00` and the name at `0x114`
+    /// [OBS 7.3.0.0379, phase 14 capture 37].
+    fn artist_name(&self, row: RowRef) -> String {
+        let lead = row.offset + 0x08;
+        let Some(lead_len) = self.string_len_at(lead) else { return String::new() };
+        let ofs = if self.u2_at(row, 0) == 0x64 {
+            usize::from(u2(self.bytes, row.offset + (0x08 + lead_len).next_multiple_of(2)))
+        } else {
+            usize::from(u1(self.bytes, lead + lead_len))
+        };
+        // The name follows its offset; an offset pointing anywhere else is
+        // not a row this reader understands. rekordbox shows such a row
+        // with an empty artist [OBS: offset moved onto the first copy].
+        if ofs <= 0x08 + lead_len {
+            return String::new();
+        }
+        self.string_at(row.offset + ofs)
     }
 
     /// The encoded length of the `DeviceSQL` string at `offset`, header

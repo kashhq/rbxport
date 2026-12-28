@@ -13,6 +13,7 @@ const budgets = JSON.parse(readFileSync(root("perf-budgets.json"), "utf8")) as {
   gates: { bundle: { initialChunkKbGz: number; totalKbGz: number } };
 };
 const limits = budgets.gates.bundle;
+limits.totalKbGz += 5; // FLX: performance mode's own allowance, on top of whatever upstream's total is
 
 const dir = root("dist/assets");
 let total = 0, initial = 0;

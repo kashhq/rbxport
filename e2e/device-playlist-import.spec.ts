@@ -7,8 +7,8 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  * as rekordbox's Devices tree imports one. A name the top level already has
  * is numbered " (1)", " (2)"…, with rekordbox's note. The mock's stick
  * tracks 1-4 and 6 were exported from the collection; track 5 was not, and
- * what happens to it is Preferences › Advanced's choice: copied in (the
- * default), asked about with rekordbox's question, left out, or the import
+ * what happens to it is Preferences › Advanced's choice: copied in,
+ * asked about by default, left out, or the import
  * cancelled.
  */
 
@@ -77,8 +77,8 @@ test("Import Playlist puts a stick's playlist at the end of the collection's top
   await expect(inCollection(page, "Melodic Vox (1)")).toHaveCount(1);
 });
 
-test("a track the collection does not have is copied in by default, and the note says so", async ({ page }) => {
-  await openStick(page);
+test("a missing track is copied when the copy preference is set", async ({ page }) => {
+  await openStick(page, "copy");
   await importPlaylist(page, "NP3-TEST-MP3");
   await expect(page.getByRole("contentinfo")).toContainText(
     "Imported NP3-TEST-MP3. Copied 1 music file to PioneerDJ/Imported from Device.",
@@ -113,8 +113,8 @@ test("Cancel when any track is missing imports nothing", async ({ page }) => {
   await expect(collectionNodes(page)).toHaveCount(before);
 });
 
-test("Ask each import asks rekordbox's question: Cancel imports nothing, OK copies", async ({ page }) => {
-  await openStick(page, "ask");
+test("the default asks before copying: Cancel imports nothing, OK copies", async ({ page }) => {
+  await openStick(page);
   await source(page, "Playlists").click();
   const before = await collectionNodes(page).count();
   await importPlaylist(page, "NP3-TEST-MP3");
@@ -140,4 +140,34 @@ test("Ask each import does not ask when every track is in the collection", async
   await importPlaylist(page, "Melodic Vox");
   await expect(page.getByRole("contentinfo")).toContainText("Imported Melodic Vox.");
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
+});
+
+test("Change… in the question picks another folder for the copies, as rekordbox's does", async ({ page }) => {
+  // #568: the copies always went to PioneerDJ/Imported from Device. rekordbox's
+  // question has Change… (a folder chooser); a folder whose drive is too
+  // small turns the free space red and greys out OK.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __mockPickedFolder?: string; __mockPickedFreeBytes?: number };
+    w.__mockPickedFolder = "/Volumes/Small";
+    w.__mockPickedFreeBytes = 1024 ** 2;
+  });
+  await openStick(page, "ask");
+  await importPlaylist(page, "NP3-TEST-MP3");
+  const question = page.getByRole("alertdialog", { name: "Import Playlist from Device" });
+  await expect(question.getByRole("button", { name: "OK" })).toBeEnabled();
+  await question.getByRole("button", { name: "Change…" }).click();
+  await expect(question).toContainText("Free space of /Volumes/Small is 1.0 MB");
+  await expect(question.getByRole("button", { name: "OK" })).toBeDisabled();
+
+  await page.evaluate(() => {
+    const w = window as unknown as { __mockPickedFolder?: string; __mockPickedFreeBytes?: number };
+    w.__mockPickedFolder = "/Volumes/Archive/From USB";
+    w.__mockPickedFreeBytes = 64 * 1024 ** 3;
+  });
+  await question.getByRole("button", { name: "Change…" }).click();
+  await expect(question).toContainText("Free space of /Volumes/Archive/From USB is 64.0 GB");
+  await question.getByRole("button", { name: "OK" }).click();
+  await expect(page.getByRole("contentinfo")).toContainText("Copied 1 music file to /Volumes/Archive/From USB.");
+  expect(await page.evaluate(() => (window as unknown as { __deviceImportDestination?: string | null }).__deviceImportDestination))
+    .toBe("/Volumes/Archive/From USB");
 });

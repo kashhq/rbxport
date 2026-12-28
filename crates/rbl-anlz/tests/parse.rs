@@ -211,7 +211,7 @@ fn reading_a_missing_file_is_an_io_error() {
 #[test]
 fn resolve_joins_a_share_relative_path() {
     let share = std::path::Path::new("/Users/dj/Library/Pioneer/rekordbox/share");
-    let p = rbl_anlz::resolve(share, "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT");
+    let p = rbl_anlz::resolve(share, "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT").unwrap();
     assert!(p.ends_with("PIONEER/USBANLZ/abc/def/ANLZ0000.DAT"));
     assert!(p.starts_with(share));
 }
@@ -439,6 +439,7 @@ fn extended_cues_carry_their_colour() {
 
     assert_eq!(entries[0].hot_cue, 1);
     assert_eq!(entries[0].kind, 1);
+    assert!(!entries[0].active_loop);
     assert_eq!(entries[0].time_ms, 4321);
     assert_eq!(entries[0].comment.as_deref(), Some("intro"));
     assert_eq!(entries[0].color_code, Some(21));
@@ -449,6 +450,72 @@ fn extended_cues_carry_their_colour() {
     assert_eq!(entries[1].hot_cue, 2);
     assert_eq!(entries[1].comment, None);
     assert_eq!(entries[1].color_code, Some(36));
+}
+
+#[test]
+fn legacy_dat_cues_read_hot_and_memory_pcpt_entries() {
+    let mut hot = vec![0; 56];
+    hot[..4].copy_from_slice(b"PCPT");
+    hot[4..8].copy_from_slice(&28_u32.to_be_bytes());
+    hot[8..12].copy_from_slice(&56_u32.to_be_bytes());
+    hot[12..16].copy_from_slice(&1_u32.to_be_bytes());
+    hot[28] = 1;
+    hot[32..36].copy_from_slice(&25_u32.to_be_bytes());
+    hot[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+    let mut memory = hot.clone();
+    memory[12..16].copy_from_slice(&0_u32.to_be_bytes());
+    memory[16..20].copy_from_slice(&4_u32.to_be_bytes());
+    memory[28] = 2;
+    memory[32..36].copy_from_slice(&494_u32.to_be_bytes());
+    memory[36..40].copy_from_slice(&2369_u32.to_be_bytes());
+    let header = |hot: bool| {
+        let mut bytes = vec![0; 12];
+        bytes[3] = u8::from(hot);
+        bytes[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        bytes
+    };
+    let file = build(&[(b"PCOB", header(true), hot), (b"PCOB", header(false), memory)]);
+    let anlz = parse(&file).unwrap();
+    assert!(anlz.cue_entries().is_empty(), "extended decoder stays PCO2-only");
+    let cues = anlz.legacy_cue_entries();
+    assert_eq!(cues.len(), 2);
+    assert_eq!((cues[0].hot_cue, cues[0].kind, cues[0].time_ms), (1, 1, 25));
+    assert_eq!((cues[1].hot_cue, cues[1].kind, cues[1].time_ms, cues[1].loop_time_ms), (0, 2, 494, 2369));
+    assert!(!cues[0].active_loop);
+    assert!(cues[1].active_loop);
+    assert!(cues.iter().all(|cue| cue.comment.is_none() && cue.color_code.is_none() && cue.rgb.is_none()));
+}
+
+#[test]
+fn legacy_dat_cues_stop_at_malformed_pcpt_entries() {
+    let mut valid = vec![0; 56];
+    valid[..4].copy_from_slice(b"PCPT");
+    valid[8..12].copy_from_slice(&56_u32.to_be_bytes());
+    valid[12..16].copy_from_slice(&1_u32.to_be_bytes());
+    valid[28] = 1;
+    valid[32..36].copy_from_slice(&25_u32.to_be_bytes());
+
+    let malformed = [
+        ("truncated", valid[..55].to_vec()),
+        ("short declared length", { let mut entry = valid.clone(); entry[8..12].copy_from_slice(&55_u32.to_be_bytes()); entry }),
+        ("length beyond payload", { let mut entry = valid.clone(); entry[8..12].copy_from_slice(&57_u32.to_be_bytes()); entry }),
+        ("huge declared length", { let mut entry = valid.clone(); entry[8..12].copy_from_slice(&u32::MAX.to_be_bytes()); entry }),
+    ];
+    for (case, entry) in malformed {
+        let mut header = vec![0; 12];
+        header[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        let file = build(&[(b"PCOB", header, entry.clone())]);
+        assert!(parse(&file).unwrap().legacy_cue_entries().is_empty(), "{case}");
+
+        let mut after_valid = valid.clone();
+        after_valid.extend(entry);
+        let mut header = vec![0; 12];
+        header[6..8].copy_from_slice(&2_u16.to_be_bytes());
+        let file = build(&[(b"PCOB", header, after_valid)]);
+        let cues = parse(&file).unwrap().legacy_cue_entries();
+        assert_eq!(cues.len(), 1, "{case}: preserve only the valid prefix");
+        assert_eq!((cues[0].hot_cue, cues[0].time_ms), (1, 25));
+    }
 }
 
 /// The share tree's cue lists are headers with nothing in them, and that is
@@ -466,6 +533,32 @@ fn a_truncated_cue_entry_does_not_run_off_the_end() {
     payload.truncate(payload.len() - 6);
     let file = build(&[(b"PCO2", vec![0, 0, 0, 1, 0, 1, 0, 0], payload)]);
     assert!(parse(&file).unwrap().cue_entries().is_empty());
+}
+
+#[test]
+fn strict_cue_decoder_rejects_partial_entries_in_any_section() {
+    let valid = cue_entry(1, 1, 100, "a", Some((21, [1, 2, 3])));
+    let header = vec![0, 0, 0, 1, 0, 1, 0, 0];
+    let empty = build(&[(b"PCO2", vec![0, 0, 0, 1, 0, 0, 0, 0], Vec::new())]);
+    assert!(parse(&empty).unwrap().strict_cue_entries().unwrap().is_empty());
+    for (declared, payload) in [(1, Vec::new()), (2, valid.clone())] {
+        let mut bad_header = header.clone();
+        bad_header[5] = declared;
+        let file = build(&[(b"PCO2", header.clone(), valid.clone()), (b"PCO2", bad_header, payload)]);
+        assert!(parse(&file).unwrap().strict_cue_entries().is_err(), "declared {declared}");
+    }
+    for damage in ["marker", "short length", "overrun", "trailing"] {
+        let mut broken = valid.clone();
+        match damage {
+            "marker" => broken[..4].copy_from_slice(b"BAD!"),
+            "short length" => broken[8..12].copy_from_slice(&1_u32.to_be_bytes()),
+            "overrun" => broken[8..12].copy_from_slice(&u32::MAX.to_be_bytes()),
+            "trailing" => broken.push(0),
+            _ => unreachable!(),
+        }
+        let file = build(&[(b"PCO2", header.clone(), valid.clone()), (b"PCO2", header.clone(), broken)]);
+        assert!(parse(&file).unwrap().strict_cue_entries().is_err(), "{damage}");
+    }
 }
 
 /// The device palette is complete for every index rekordbox accepts.
@@ -546,4 +639,43 @@ fn a_grid_edit_empties_the_extended_grid_and_nothing_else() {
         without.with_extended_grid_cleared().is_none(),
         "nothing to empty"
     );
+}
+
+/// rekordbox's Set 1st Bar is the `PQT2` header word at 36: Horizon's export,
+/// with bar 1 moved to its 7th beat, carries this header [OBS]. Emptying the
+/// extended grid keeps it; setting it on a file without `PQT2` adds an empty
+/// one before `PWV5`, as rekordbox orders them.
+#[test]
+fn the_first_bar_lives_in_the_extended_grid_header_and_survives_emptying() {
+    let horizon = hex("000000000100000200000000000343f80000003d000243f80002c0b50000020c035c9c040000000700000000");
+    let file = build(&[
+        (b"PPTH", vec![0, 0, 0, 4], vec![0, b'a', 0, 0]),
+        (b"PQT2", horizon, vec![0; 4]),
+        (b"PWV5", vec![0; 12], vec![1, 2]),
+    ]);
+    let parsed = parse(&file).unwrap();
+    assert_eq!(parsed.first_bar(), 7);
+    let cleared = parse(&parsed.with_extended_grid_cleared().unwrap()).unwrap();
+    assert_eq!(cleared.first_bar(), 7, "an emptied grid keeps the user's first bar");
+    assert!(cleared.section(b"PQT2").unwrap().payload.is_empty());
+    assert!(parsed.with_first_bar(7).is_none(), "nothing to change");
+
+    let without = parse(&build(&[
+        (b"PPTH", vec![0, 0, 0, 4], vec![0, b'a', 0, 0]),
+        (b"PWV5", vec![0; 12], vec![1, 2]),
+    ]))
+    .unwrap();
+    assert_eq!(without.first_bar(), 0);
+    let set = parse(&without.with_first_bar(9).unwrap()).unwrap();
+    assert_eq!(set.first_bar(), 9);
+    let tags: Vec<_> = set.sections.iter().map(|s| s.tag).collect();
+    assert_eq!(tags, [FourCc::new(b"PPTH"), FourCc::new(b"PQT2"), FourCc::new(b"PWV5")]);
+    assert_eq!(set.sections[0], without.sections[0]);
+    assert_eq!(set.sections[2], without.sections[1]);
+    let unset = parse(&set.with_first_bar(0).unwrap()).unwrap();
+    assert_eq!(unset.first_bar(), 0);
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
 }

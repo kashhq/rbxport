@@ -18,24 +18,60 @@ const UNAVAILABLE: &str = "This platform did not provide the dropped files' loca
 pub fn dropped_file_paths(names: Vec<String>) -> Result<Vec<String>, String> {
     #[cfg(target_os = "macos")]
     {
-        let paths = macos_paths();
-        validate_paths(&names, paths)
+        macos_paths(&names)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = names;
+        // On Windows this command only runs when the page found no
+        // `window.chrome.webview.postMessageWithAdditionalObjects` to post the
+        // drop to instead (`droppedFilePaths` in `src/ipc/client.ts`); on Linux,
+        // a DOM drop that reaches here has no native-path handling either.
+        // Neither case has diagnostics of its own, so a report naming this
+        // message previously gave no way to tell them apart from a WebView2
+        // bridge refusal (issue #847).
+        tracing::warn!(
+            file_count = names.len(),
+            "dropped_file_paths has no implementation on this platform; the page's own drop handling found no other way to resolve paths"
+        );
         Err("This platform did not provide the dropped files' locations.".into())
     }
 }
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn macos_paths() -> Vec<String> {
+fn macos_paths(names: &[String]) -> Result<Vec<String>, String> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
 
     // SAFETY: AppKit exports these immutable, process-lifetime NSString constants.
     let board = NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag });
-    pasteboard_paths(&board)
+    resolve_pasteboard_paths(&board, names)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn resolve_pasteboard_paths(
+    board: &objc2_app_kit::NSPasteboard,
+    names: &[String],
+) -> Result<Vec<String>, String> {
+    use objc2::ClassType;
+    use objc2_foundation::{NSArray, NSURL};
+
+    if let Ok(paths) = validate_paths(names, pasteboard_paths(board)) {
+        return Ok(paths);
+    }
+
+    // A local file can be published as a generic URL instead of a per-item
+    // file URL string. Ask AppKit for URLs and validate the full selection.
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    // SAFETY: NSURL conforms to NSPasteboardReading; no custom options are used.
+    let paths = unsafe { board.readObjectsForClasses_options(&classes, None) }
+        .map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .filter_map(|item| item.downcast_ref::<NSURL>().and_then(local_file_path))
+                .collect()
+        });
+    validate_paths(names, paths)
 }
 
 #[cfg(target_os = "macos")]
@@ -53,12 +89,17 @@ fn pasteboard_paths(board: &objc2_app_kit::NSPasteboard) -> Vec<String> {
             // SAFETY: immutable NSString constant exported by AppKit.
             let value = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
             let url = NSURL::URLWithString(&value)?;
-            if !url.isFileURL() {
-                return None;
-            }
-            url.path().map(|path| path.to_string())
+            local_file_path(&url)
         })
         .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn local_file_path(url: &objc2_foundation::NSURL) -> Option<String> {
+    if !url.isFileURL() {
+        return None;
+    }
+    url.path().map(|path| path.to_string())
 }
 
 /// Refuse incomplete or unrelated pasteboard contents instead of importing a
@@ -111,7 +152,16 @@ fn reply(id: &str, paths: Result<Vec<String>, String>) -> String {
         Ok(paths) if !paths.is_empty() && paths.iter().all(|path| !path.is_empty()) => {
             serde_json::json!({ REQUEST_KEY: id, "paths": paths })
         }
-        Ok(_) => serde_json::json!({ REQUEST_KEY: id, "error": UNAVAILABLE }),
+        // A successful COM read can still return zero objects or an empty
+        // path. The page separately checks that the count matches its files.
+        Ok(paths) => {
+            tracing::warn!(
+                returned = paths.len(),
+                empty = paths.iter().filter(|path| path.is_empty()).count(),
+                "WebView2 returned no dropped-file paths or an empty path"
+            );
+            serde_json::json!({ REQUEST_KEY: id, "error": UNAVAILABLE })
+        }
         Err(error) => serde_json::json!({ REQUEST_KEY: id, "error": error }),
     };
     answer.to_string()
@@ -179,7 +229,7 @@ mod webview2 {
     ///
     /// # Safety
     /// Must run inside the `WebMessageReceived` handler that received `args`.
-    unsafe fn dropped_paths(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Result<Vec<String>, String> {
+    pub(super) unsafe fn dropped_paths(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Result<Vec<String>, String> {
         let read = || -> windows_core::Result<Vec<String>> {
             // Needs a WebView2 Runtime that supports `AdditionalObjects`.
             let args = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>()?;
@@ -206,9 +256,41 @@ mod webview2 {
     }
 }
 
+#[cfg(all(windows, test))]
+#[path = "file_drop_windows_tests.rs"]
+#[allow(unsafe_code, non_snake_case, clippy::pedantic, clippy::unwrap_used, clippy::expect_used)]
+mod windows_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{reply, request_id, validate_paths, REQUEST_KEY, UNAVAILABLE};
+    #[cfg(not(target_os = "macos"))]
+    use super::dropped_file_paths;
+
+    /// `dropped_file_paths` is the command `droppedFilePaths` in
+    /// `src/ipc/client.ts` falls back to when the page finds no
+    /// `postMessageWithAdditionalObjects` on `window.chrome.webview`; on every
+    /// non-macOS target it has always refused, so a passing test here is
+    /// evidence that this exact message can still come from either that
+    /// fallback or a `WebView2` bridge refusal (`reply`'s own `Ok` branch
+    /// below), not proof either one still happens (issue #847).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn refuses_on_every_non_macos_target() {
+        assert_eq!(dropped_file_paths(vec!["a.mp3".into(), "b.mp3".into()]), Err(UNAVAILABLE.to_owned()));
+    }
+
+    /// The page tags this refusal with its source and platform
+    /// (`dropUnavailable` in `src/ipc/client.ts`) by matching the text
+    /// exactly, and the message must never carry the dropped names.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn refusal_matches_the_page_text_and_omits_names() {
+        assert_eq!(
+            dropped_file_paths(vec!["private-name.mp3".into()]),
+            Err("This platform did not provide the dropped files' locations.".to_owned()),
+        );
+    }
 
     #[test]
     fn answers_only_requests_for_dropped_files() {
@@ -244,6 +326,39 @@ mod tests {
         }
     }
 
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn invalid_path_diagnostics_contain_counts_without_names_or_request_ids() {
+        use tracing_subscriber::prelude::*;
+        // Parallel reply tests share this tracing callsite. Run its collector
+        // in a separate process so they cannot affect the captured events.
+        const CHILD: &str = "RBXPORT_DROP_LOG_CAPTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "file_drop::tests::invalid_path_diagnostics_contain_counts_without_names_or_request_ids"])
+                .env(CHILD, "1").env("RB_LITE_TEST", "1").output().expect("isolated log test");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let held: &'static std::sync::Mutex<crate::logging::LogBuffer> =
+            Box::leak(Box::new(std::sync::Mutex::new(crate::logging::LogBuffer::new(4))));
+        let subscriber = tracing_subscriber::registry().with(crate::logging::BufferLayer(held));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            reply("fixture-private-id", Ok(vec![r"C:\fixture\private-name.mp3".into(), String::new()]));
+            reply("fixture-private-id", Ok(Vec::new()));
+            reply("fixture-private-id", Ok(vec![r"C:\fixture\private-name.mp3".into()]));
+        });
+        let page = held.lock().expect("fixture buffer").after(0);
+        let messages: Vec<_> = page.lines.iter().map(|line| line.message.as_str()).collect();
+        assert_eq!(messages, [
+            "WebView2 returned no dropped-file paths or an empty path returned=2 empty=1",
+            "WebView2 returned no dropped-file paths or an empty path returned=0 empty=0",
+        ]);
+        assert!(page.lines.iter().all(|line| line.level == "warn"));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[allow(unsafe_code)]
@@ -265,6 +380,31 @@ mod tests {
             board.setString_forType(&NSString::from_str("https://example.com/a.mp3"), file_type)
         );
         assert_eq!(super::pasteboard_paths(&board), Vec::<String>::new());
+        board.clearContents();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn resolves_local_file_published_as_generic_url() {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeURL};
+        use objc2_foundation::NSString;
+
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        // SAFETY: immutable NSString constant exported by AppKit.
+        let url_type = unsafe { NSPasteboardTypeURL };
+        let name = "track #1.wav".to_owned();
+        let file_url = NSString::from_str("file:///private/tmp/track%20%231.wav");
+        assert!(board.setString_forType(&file_url, url_type));
+        assert_eq!(
+            super::resolve_pasteboard_paths(&board, std::slice::from_ref(&name)),
+            Ok(vec!["/private/tmp/track #1.wav".into()])
+        );
+        assert!(super::resolve_pasteboard_paths(&board, &[name.clone(), "missing.wav".into()]).is_err());
+        board.clearContents();
+        let web_url = NSString::from_str("https://example.invalid/track%20%231.wav");
+        assert!(board.setString_forType(&web_url, url_type));
+        assert!(super::resolve_pasteboard_paths(&board, &[name]).is_err());
         board.clearContents();
     }
 
@@ -290,7 +430,8 @@ mod tests {
             ("\u{e4} \u{f6} \u{fc}.mp3", "/Music/a\u{308} o\u{308} u\u{308}.mp3"),
         ];
         for (name, path) in cases {
-            // The path is the pasteboard's, untouched: it is what rekordbox stores.
+            // The path is the pasteboard's, untouched; the import stores it as
+            // rekordbox does (precomposed on macOS).
             assert_eq!(validate_paths(&[name.into()], vec![path.into()]), Ok(vec![path.to_owned()]), "{name}");
         }
     }

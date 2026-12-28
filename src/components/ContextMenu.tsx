@@ -15,6 +15,8 @@ import styles from "./ContextMenu.module.css";
 const EDGE = 8;
 
 export interface ContextMenuProps<A extends string> {
+  /** Menus inside a native modal must stay in its top-layer subtree. */
+  container?: HTMLElement | null;
   x: number;
   y: number;
   rows: readonly MenuRow<A>[];
@@ -31,7 +33,7 @@ export interface ContextMenuProps<A extends string> {
 }
 
 export function ContextMenu<A extends string>({
-  x, y, rows, context, label, title, onChoose, onClose,
+  x, y, rows, context, label, title, onChoose, onClose, container,
 }: ContextMenuProps<A>) {
   const box = useRef<HTMLDivElement>(null);
   const submenu = useRef<HTMLDivElement>(null);
@@ -53,11 +55,17 @@ export function ContextMenu<A extends string>({
     const scroll = (event: Event) => {
       if (!box.current?.contains(event.target as Node)) onClose();
     };
-    window.addEventListener("scroll", scroll, true);
+    // A scroll event arrives a frame after the scroll itself, so a list that
+    // brought the row into view on the press that opened the menu would
+    // close it on the spot. The scroll steps run before a frame's callbacks:
+    // listening from the next frame leaves that scroll out and hears every
+    // one made once the menu is open.
+    const frame = requestAnimationFrame(() => window.addEventListener("scroll", scroll, true));
     return () => {
       window.removeEventListener("mousedown", outside, true);
       window.removeEventListener("keydown", key);
       window.removeEventListener("resize", onClose);
+      cancelAnimationFrame(frame);
       window.removeEventListener("scroll", scroll, true);
     };
   }, [onClose]);
@@ -108,7 +116,7 @@ export function ContextMenu<A extends string>({
           <div key={`sep-${index}`} className={styles.separator} role="separator" />
         ) : (
           <div
-            key={row.label}
+            key={row.literal && row.action !== null ? row.action : row.label}
             className={styles.row}
             // Hover opens it and moving to another entry closes it, which is
             // what a menu does; the click is for a pointer that arrives
@@ -119,6 +127,7 @@ export function ContextMenu<A extends string>({
               type="button"
               role="menuitem"
               className={styles.item}
+              data-i18n-ignore={row.literal || undefined}
               disabled={!enabled(row, context)}
               // Said as well as done: a greyed entry is still read out as one
               // rekordbox has, just one this cannot choose.
@@ -146,12 +155,13 @@ export function ContextMenu<A extends string>({
                     <div key={`sub-${at}`} className={styles.separator} role="separator" />
                   ) : (
                     <button
-                      key={child.label}
+                      key={child.literal && child.action !== null ? child.action : child.label}
                       type="button"
                       role={child.checked === undefined ? "menuitem" : "menuitemradio"}
                       aria-checked={child.checked}
                       className={styles.item}
                       data-checked={child.checked || undefined}
+                      data-i18n-ignore={child.literal || undefined}
                       disabled={!enabled(child, context)}
                       aria-disabled={enabled(child, context) ? undefined : true}
                       onClick={() => {
@@ -170,6 +180,6 @@ export function ContextMenu<A extends string>({
         ),
       )}
     </div>,
-    document.body,
+    container ?? document.body,
   );
 }

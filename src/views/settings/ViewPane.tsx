@@ -5,8 +5,10 @@
  * Color's Appearance is drawn greyed on Dark: the light theme is not built,
  * and a radio that cannot be chosen still says the choice exists.
  */
-import { BROWSE_SCALE_STEPS } from "@/lib/preferences";
-import { LANGUAGE_CHOICES } from "@/i18n";
+import { useState } from "react";
+import { getBackend } from "@/ipc/client";
+import { BROWSE_ICON_SIZES, BROWSE_SCALE_STEPS } from "@/lib/preferences";
+import { LANGUAGE_CHOICES, useTranslation } from "@/i18n";
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
 import {
@@ -27,8 +29,18 @@ export interface ViewPaneProps {
   onResetLayout: () => void;
 }
 
+/** Coloring of played tracks › RESET, once the question is answered OK. */
+async function resetPlayedTracks(t: (text: string) => string): Promise<void> {
+  const backend = await getBackend();
+  if (await backend.confirm(t("Reset LINK EXPORT played-track colors?"), { yes: t("OK"), no: t("Cancel") })) {
+    await backend.resetPlayedTracks();
+  }
+}
+
 export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) {
+  const t = useTranslation();
   const { preferences, update } = usePreferencesContext();
+  const [resetFailed, setResetFailed] = useState(false);
   const view = preferences.view;
   const set = (patch: Partial<typeof view>) => update("view", patch);
 
@@ -175,13 +187,48 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
         />
         <Toggle label="Bold" nested checked={view.browseBold} onChange={(browseBold) => set({ browseBold })} />
         <Separator />
-        <Sub>Line Space</Sub>
+        <Sub>{t("Line Space (Tree View)")}</Sub>
         <Slider
-          label="Line Space"
+          label={t("Line Space (Tree View)")}
+          value={view.treeLineSpace}
+          steps={BROWSE_SCALE_STEPS}
+          onChange={(treeLineSpace) => set({ treeLineSpace })}
+        />
+        <Separator />
+        <Sub>{t("Line Space (Track List)")}</Sub>
+        <Slider
+          label={t("Line Space (Track List)")}
           value={view.browseLineSpace}
           steps={BROWSE_SCALE_STEPS}
           onChange={(browseLineSpace) => set({ browseLineSpace })}
         />
+        <Checkbox
+          label={t("Show the selected track to the center")}
+          checked={view.centerSelectedTrack}
+          onChange={(centerSelectedTrack) => set({ centerSelectedTrack })}
+        />
+        <Separator />
+        <Sub>{t("Sidebar Icon Size")}</Sub>
+        <Slider
+          label={t("Sidebar Icon Size")}
+          value={BROWSE_ICON_SIZES.indexOf(view.browseIconSize)}
+          steps={BROWSE_ICON_SIZES.length}
+          onChange={(stop) => set({ browseIconSize: BROWSE_ICON_SIZES[stop] ?? view.browseIconSize })}
+        />
+        <Separator />
+        <Sub>Coloring of played tracks (LINK EXPORT)</Sub>
+        <Checkbox
+          label={t("Reset color when exiting RBXport")}
+          checked={view.resetLinkColorsOnExit}
+          onChange={(resetLinkColorsOnExit) => set({ resetLinkColorsOnExit })}
+        />
+        <div className={styles.actions}>
+          <Button onClick={() => {
+            setResetFailed(false);
+            void resetPlayedTracks(t).catch(() => setResetFailed(true));
+          }}>RESET</Button>
+        </div>
+        {resetFailed && <p role="alert">{t("Could not reset LINK played-track colors.")}</p>}
       </Section>
       <Section title="RBXport VU Meter">
         <Radios label="RBXport VU Meter" value={view.vuMeter}
@@ -197,6 +244,11 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
             { value: "alphanumeric", label: "Alphanumeric" },
           ]}
           onChange={(keyDisplay) => set({ keyDisplay })}
+        />
+        <Checkbox
+          label={t("Display key information from the database")}
+          checked={view.databaseKeyDisplay}
+          onChange={(databaseKeyDisplay) => set({ databaseKeyDisplay })}
         />
         <Separator />
         <Sub>Sort keys</Sub>

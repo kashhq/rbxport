@@ -9,7 +9,7 @@
 
 
 
-.nodes { flex: 1; min-width: 0; overflow: auto; }
+.nodes { flex: 1; min-width: 0; min-height: 0; overflow: hidden auto; }
 /* The tree's scrollbar, as the 2026-09-09 capture (9.10.38 PM) draws it: a
    12pt black column at the tree's right edge with an 8pt thumb of the
    divider grey 2pt in, no end buttons, always showing. Beside the 5pt gutter
@@ -148,11 +148,19 @@
   font-size: var(--f-size-sm);
 }
 
+.libraryError {
+  margin: 0;
+  padding: 4px 8px 4px 0;
+  color: var(--c-error);
+  font-size: var(--f-size-sm);
+  overflow-wrap: anywhere;
+}
+
 /* While tracks are being dragged, only the playlist under the pointer says
    it would take them — the way the selection does. [ASSUME] the colour: no
    capture holds a drag in progress, and the selection blue is what rekordbox
    uses for "this row". The other playlists stay as they are. */
 .node[data-over] { background: var(--c-select); }
 
-.content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.content { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .search { margin: 4px; flex-shrink: 0; }

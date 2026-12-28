@@ -10,7 +10,7 @@ const held = vi.hoisted(() => ({
   backend: { linkStatus: vi.fn(), onLinkStatus: vi.fn(), startLinkExport: vi.fn(), stopLinkExport: vi.fn() },
 }));
 vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve(held.backend) }));
-vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false } }, update: held.update }) }));
+vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, exportName: "Library 🎧", waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false } }, update: held.update }) }));
 const off: LinkStatus = { on: false, problem: null, interface: null, interfaces: [], players: [], master: false, masterBpm: 120, state: "off", number: null };
 const blocked = { ...off, problem: "rekordbox is running and holds the link ports. Quit it to turn LINK on." };
 let host: HTMLDivElement;
@@ -84,7 +84,16 @@ it("starts LINK with device settings and independent key order", async () => {
     waveformPosition: "left",
     overviewWaveform: "full",
     keyDisplay: "alphanumeric",
-  }, "musical");
+  }, "musical", "Library 🎧");
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="Export Name"]')?.matches(":disabled")).toBe(true);
+});
+
+it("restores automatic Export Name when reset", async () => {
+  held.backend.linkStatus.mockResolvedValue(off);
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  const reset = [...host.querySelectorAll("button")].find(button => button.textContent === "Reset");
+  act(() => reset?.click());
+  expect(held.update).toHaveBeenCalledWith("djSystem", { exportName: null });
 });
 
 it("offers automatic LINK joining and saves it as an opt-in", async () => {
@@ -95,4 +104,22 @@ it("offers automatic LINK joining and saves it as an opt-in", async () => {
   expect(toggle?.checked).toBe(false);
   act(() => toggle?.click());
   expect(held.update).toHaveBeenCalledWith("djSystem", { autoJoinLink: true });
+});
+
+it("lists devices up to ID 100 and leaves out TC-SHOWKONTROL above it (issue #582)", async () => {
+  const device = (number: number, name: string, kind = "device") => ({
+    number, name, kind, address: `10.0.0.${number % 255}`, loaded: null, playing: false, master: false,
+    sync: false, cued: false, linkCue: false, mounted: false,
+  });
+  held.backend.linkStatus.mockResolvedValue({
+    ...off, on: true, state: "up", interface: { name: "en0", address: "10.0.0.2" } as LinkStatus["interface"],
+    players: [device(33, "XDJ-AZ", "player"), device(100, "Edge device"), device(101, "TC-SHOWKONTROL")],
+  });
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  const table = host.querySelector('table[aria-label="Devices on the link"]');
+  expect(table?.textContent).toContain("XDJ-AZ");
+  expect(table?.textContent).toContain("Edge device");
+  expect(table?.textContent).not.toContain("TC-SHOWKONTROL");
+  expect(table?.querySelectorAll("tbody tr")).toHaveLength(2);
+  expect(host.querySelector("h4 span")?.textContent).toBe("2");
 });

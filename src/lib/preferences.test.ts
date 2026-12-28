@@ -1,18 +1,43 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   BPM_RANGES,
   bpmRangeLimits,
   browseListVars,
   browseScale,
+  browseRowScale,
+  browserKeyDisplay,
   BROWSE_SCALE_DEFAULT,
   DEFAULT_PREFERENCES,
   formatKey,
   quantizeFraction,
   sanitisePreferences,
+  savePreferences,
+  loadPreferences,
 } from "./preferences";
 
+describe("path mappings (#1057)", () => {
+  it("keeps rules out of preferences: stored JSON written before them loads exactly as before", () => {
+    const stored: Record<string, unknown> = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } };
+    const loaded = sanitisePreferences(stored);
+    expect(sanitisePreferences(stored)).toEqual(loaded);
+    expect(loaded).toEqual({ ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } });
+    expect(loaded.advanced.protectLibrary).toBe(false);
+    expect(JSON.stringify(loaded)).not.toMatch(/pathMapping|pathRules/i);
+    expect(Object.keys(sanitisePreferences({})).sort()).toEqual(Object.keys(DEFAULT_PREFERENCES).sort());
+    expect(Object.keys(loaded).sort()).toEqual(Object.keys(DEFAULT_PREFERENCES).sort());
+  });
+});
+
 describe("sanitisePreferences", () => {
+  it("keeps the chosen output device and treats anything else as the system default (#799)", () => {
+    expect(DEFAULT_PREFERENCES.audio.outputDevice).toBeNull();
+    expect(sanitisePreferences({ audio: {} }).audio.outputDevice).toBeNull();
+    expect(sanitisePreferences({ audio: { outputDevice: "alsa:hw:M4" } }).audio.outputDevice).toBe("alsa:hw:M4");
+    for (const bad of ["", 3, {}, false, undefined]) {
+      expect(sanitisePreferences({ audio: { outputDevice: bad } }).audio.outputDevice).toBeNull();
+    }
+  });
   it("enables rating imports for older settings and remembers explicit off choices", () => {
     expect(DEFAULT_PREFERENCES.usbExport).toMatchObject({ importButtonRatings: true });
     expect(sanitisePreferences({ usbExport: {} }).usbExport).toMatchObject({ importButtonRatings: true });
@@ -73,6 +98,38 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ analysis: { writeKeyTag: true } }).analysis.writeKeyTag).toBe(true);
   });
 
+  it("leaves Add My Tag to the Comments off until it is switched on", () => {
+    // rekordbox's `writeMytag` defaults to off (#605).
+    expect(DEFAULT_PREFERENCES.advanced.myTagComments).toBe(false);
+    expect(sanitisePreferences({ advanced: { myTagComments: "yes" } }).advanced.myTagComments).toBe(false);
+    expect(sanitisePreferences({ advanced: { myTagComments: true } }).advanced.myTagComments).toBe(true);
+  });
+
+  it("leaves audio-file tag writing off for fresh and existing users until it is switched on (#1238)", () => {
+    expect(DEFAULT_PREFERENCES.advanced.writeMetadataTags).toBe(false);
+    // Nothing stored: a fresh user.
+    expect(sanitisePreferences({}).advanced.writeMetadataTags).toBe(false);
+    // Preferences saved by a version without the setting: the section is
+    // there, the key is not, and the user stays off after the upgrade.
+    const upgraded = sanitisePreferences({ advanced: { protectLibrary: false, myTagComments: true, doubleClickToEdit: true } });
+    expect(upgraded.advanced.writeMetadataTags).toBe(false);
+    expect(upgraded.advanced.myTagComments).toBe(true);
+    // Anything but a stored true is off.
+    for (const stored of ["yes", 1, null, "true", {}]) {
+      expect(sanitisePreferences({ advanced: { writeMetadataTags: stored } }).advanced.writeMetadataTags).toBe(false);
+    }
+    expect(sanitisePreferences({ advanced: { writeMetadataTags: true } }).advanced.writeMetadataTags).toBe(true);
+    // And it survives a save and load.
+    const on = sanitisePreferences({ advanced: { writeMetadataTags: true } });
+    expect(sanitisePreferences({ ...on }).advanced.writeMetadataTags).toBe(true);
+  });
+
+  it("analyses the key unless Analyze key is switched off", () => {
+    expect(DEFAULT_PREFERENCES.analysis.detectKey).toBe(true);
+    expect(sanitisePreferences({ analysis: { detectKey: "no" } }).analysis.detectKey).toBe(true);
+    expect(sanitisePreferences({ analysis: { detectKey: false } }).analysis.detectKey).toBe(false);
+  });
+
   it("offers rekordbox's ten BPM ranges with 70-180 the default", () => {
     expect(BPM_RANGES).toEqual(["70-180", "48-95", "58-115", "68-135", "78-155", "88-175", "98-195", "108-215", "118-235", "128-255"]);
     expect(DEFAULT_PREFERENCES.analysis.bpmRange).toBe("70-180");
@@ -91,6 +148,24 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences(undefined)).toEqual(DEFAULT_PREFERENCES);
     expect(sanitisePreferences("view")).toEqual(DEFAULT_PREFERENCES);
     expect(sanitisePreferences({ view: 3, advanced: [] })).toEqual(DEFAULT_PREFERENCES);
+  });
+
+  it.each([[0, 12], [1, 12], [2, 16], [3, 24], [4, 32], [20, 20]])(
+    "reads stored sidebar icon size %i as %i px",
+    (stored, pixels) => {
+      expect(sanitisePreferences({ view: { browseIconSize: stored } }).view.browseIconSize).toBe(pixels);
+    },
+  );
+
+  it("gives the tree the stored Line Space until it has its own", () => {
+    const lineSpaces = (view: unknown) => {
+      const out = sanitisePreferences({ view }).view;
+      return [out.treeLineSpace, out.browseLineSpace];
+    };
+    expect(lineSpaces({ browseLineSpace: 4 })).toEqual([4, 4]);
+    expect(lineSpaces({ browseLineSpace: 4, treeLineSpace: 0 })).toEqual([0, 4]);
+    expect(lineSpaces({ treeLineSpace: 0 })).toEqual([0, BROWSE_SCALE_DEFAULT]);
+    expect(lineSpaces({})).toEqual([BROWSE_SCALE_DEFAULT, BROWSE_SCALE_DEFAULT]);
   });
 
   it("keeps every valid choice and replaces each bad one on its own", () => {
@@ -149,6 +224,50 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { relocateFolders: ["/a"] } }).advanced.relocateUserFolders).toBe(true);
   });
 
+  it("keeps the iTunes Library File across restarts, and only a path (#1375)", () => {
+    const path = "D:/Music/iTunes/iTunes Music Library.xml";
+    expect(sanitisePreferences({ advanced: { itunesLibrary: ` ${path} ` } }).advanced.itunesLibrary).toBe(path);
+    expect(sanitisePreferences({ advanced: { itunesLibrary: 7 } }).advanced.itunesLibrary).toBe("");
+    expect(sanitisePreferences({}).advanced.itunesLibrary).toBe("");
+    let saved: string | null = null;
+    vi.stubGlobal("localStorage", { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } });
+    try {
+      savePreferences({ ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, itunesLibrary: path } });
+      expect(loadPreferences().advanced.itunesLibrary).toBe(path);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the search-folder list as a list, so a folder with a semicolon stays one folder (#454)", () => {
+    // [OBS rekordbox 7.2.19 static] rekordbox joins `AutoRelocateSearchPaths`
+    // with `;` and splits it back, so such a name becomes two entries
+    // [hypothesis]. rbxport stores a JSON array and is not subject to that.
+    const folders = ["/Volumes/a;b/Music", "/Volumes/c"];
+    const saved = JSON.stringify({ advanced: { relocateFolders: folders } });
+    const out = sanitisePreferences(JSON.parse(saved));
+    expect(out.advanced.relocateFolders).toEqual(folders);
+  });
+
+  it("restoring the four boxes' defaults leaves the folder list alone (#454)", () => {
+    // [OBS rekordbox 7.2.19 static, `DetailAutoRelocate::reset`] reset sets
+    // the four toggles to 1, 1, 1, 0 and does not clear the folder list.
+    // The Advanced reset stores the resulting object with the
+    // four defaults and a folder list, which must read back with both intact.
+    const out = sanitisePreferences({
+      advanced: {
+        relocateFolders: ["/Volumes/Tunes"],
+        relocateMusic: true,
+        relocateVideo: true,
+        relocateDesktop: true,
+        relocateUserFolders: false,
+      },
+    }).advanced;
+    expect([out.relocateMusic, out.relocateVideo, out.relocateDesktop, out.relocateUserFolders])
+      .toEqual([true, true, true, false]);
+    expect(out.relocateFolders).toEqual(["/Volumes/Tunes"]);
+  });
+
   it("checks for updates unless the store plainly says not to", () => {
     // A store written before the switch existed has no such key.
     expect(sanitisePreferences({ advanced: {} }).advanced.checkUpdates).toBe(true);
@@ -158,12 +277,19 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: {} }).advanced.updateFrequency).toBe("start");
   });
 
+  it("keeps everyone on stable updates unless nightly was chosen", () => {
+    expect(sanitisePreferences({ advanced: { checkUpdates: true } }).advanced.updateChannel).toBe("stable");
+    expect(sanitisePreferences({ advanced: { updateChannel: "beta" } }).advanced.updateChannel).toBe("stable");
+    expect(sanitisePreferences({ advanced: { updateChannel: "nightly" } }).advanced.updateChannel).toBe("nightly");
+  });
 
 
-  it("copies a device playlist's missing tracks by default and keeps each other choice (#198)", () => {
-    expect(DEFAULT_PREFERENCES.advanced.deviceImportMissing).toBe("copy");
-    expect(sanitisePreferences({ advanced: {} }).advanced.deviceImportMissing).toBe("copy");
-    expect(sanitisePreferences({ advanced: { deviceImportMissing: "skip" } }).advanced.deviceImportMissing).toBe("copy");
+
+  it("asks before copying a device playlist's missing tracks by default and keeps each stored choice (#568)", () => {
+    expect(DEFAULT_PREFERENCES.advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: {} }).advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: { deviceImportMissing: "skip" } }).advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: { deviceImportMissing: "copy" } }).advanced.deviceImportMissing).toBe("copy");
     for (const choice of ["copy", "ask", "matched", "cancel"] as const) {
       expect(sanitisePreferences({ advanced: { deviceImportMissing: choice } }).advanced.deviceImportMissing).toBe(choice);
     }
@@ -195,9 +321,20 @@ describe("formatKey", () => {
     expect(formatKey("Ebm", "classic")).toBe("Ebm");
     expect(formatKey("Ebm", "alphanumeric")).toBe("2A");
     expect(formatKey("C", "alphanumeric")).toBe("8B");
+    expect(formatKey("12A", "classic")).toBe("Dbm");
+    expect(formatKey("12A", "alphanumeric")).toBe("12A");
     // A key the wheel does not know is shown as it is, not hidden.
     expect(formatKey("Unknown", "alphanumeric")).toBe("Unknown");
     expect(formatKey("", "alphanumeric")).toBe("");
+  });
+
+  it("preserves the stored label and remembers the notation when the override is disabled", () => {
+    const view = sanitisePreferences({ view: { keyDisplay: "alphanumeric", databaseKeyDisplay: true } }).view;
+    for (const key of ["Ebm", "2A", "Unrecognized Label", ""]) {
+      expect(formatKey(key, browserKeyDisplay(view))).toBe(key);
+    }
+    expect(formatKey("Ebm", browserKeyDisplay({ ...view, databaseKeyDisplay: false }))).toBe("2A");
+    expect(sanitisePreferences({}).view.databaseKeyDisplay).toBe(false);
   });
 });
 
@@ -217,8 +354,8 @@ describe("the sliders and the quantize value", () => {
 });
 
  it("defaults Import to cues, history and ratings and preserves saved choices", () => {
-  expect(sanitisePreferences({}).usbExport).toEqual({ deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true });
-  expect(sanitisePreferences({ usbExport: { importButtonHistory: false, importButtonRatings: false } }).usbExport).toEqual({ deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: false, importButtonSettings: false, importButtonRatings: false });
+  expect(sanitisePreferences({}).usbExport).toEqual({ xdjR1Support: false, deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, hideItunes: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true });
+  expect(sanitisePreferences({ usbExport: { importButtonHistory: false, importButtonRatings: false } }).usbExport).toEqual({ xdjR1Support: false, deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, hideItunes: false, importButtonCues: true, importButtonHistory: false, importButtonSettings: false, importButtonRatings: false });
   expect(sanitisePreferences({ usbExport: { importButtonCues: false, importButtonSettings: true } }).usbExport).toMatchObject({ importButtonCues: false, importButtonHistory: true, importButtonSettings: true });
 });
 
@@ -241,7 +378,7 @@ it("defaults compatibility conversion to off and WAV, and preserves AIFF and MP3
 
 describe("browseListVars", () => {
   it("scales row height and font size from the Browse sliders", () => {
-    const v = { browseFontSize: 4, browseLineSpace: 0, browseBold: true };
+    const v = { browseFontSize: 4, treeLineSpace: 0, browseBold: true };
     const vars = browseListVars(v, 25);
     expect(vars["--s-row-height"]).toBe("20px");
     expect(vars["--f-size-ui"]).toBe("calc(1.3 * var(--f-size-ui-base))");
@@ -249,10 +386,53 @@ describe("browseListVars", () => {
   });
   it("is the measured size at the default stops", () => {
     const vars = browseListVars(
-      { browseFontSize: BROWSE_SCALE_DEFAULT, browseLineSpace: BROWSE_SCALE_DEFAULT, browseBold: false },
+      { browseFontSize: BROWSE_SCALE_DEFAULT, treeLineSpace: BROWSE_SCALE_DEFAULT, browseBold: false },
       25,
     );
     expect(vars["--s-row-height"]).toBe("25px");
     expect(vars["--browse-weight"]).toBe(400);
+  });
+});
+
+// Issue 540: rekordbox 7.2.19 keeps the Playback time setting in 1–60
+// seconds, 60 by default, and reads anything else as the default
+// (`SettingIF::getCurrentPlayedTime` @0x1015d43f8).
+it("keeps the Playback time setting in rekordbox's 1 to 60 seconds, 60 by default", () => {
+  expect(DEFAULT_PREFERENCES.advanced.playbackTime).toBe(60);
+  expect(sanitisePreferences({}).advanced.playbackTime).toBe(60);
+  expect(sanitisePreferences({ advanced: { playbackTime: 1 } }).advanced.playbackTime).toBe(1);
+  expect(sanitisePreferences({ advanced: { playbackTime: 30 } }).advanced.playbackTime).toBe(30);
+  for (const stored of [0, 61, 12.5, "30", null]) {
+    expect(sanitisePreferences({ advanced: { playbackTime: stored } }).advanced.playbackTime).toBe(60);
+  }
+});
+
+it("persists the global R1 preference and defaults old settings to off", () => {
+  expect(sanitisePreferences({}).usbExport.xdjR1Support).toBe(false);
+  expect(sanitisePreferences({ usbExport: { xdjR1Support: true } }).usbExport.xdjR1Support).toBe(true);
+  expect(sanitisePreferences({ usbExport: { xdjR1Support: "true" } }).usbExport.xdjR1Support).toBe(false);
+  let saved: string | null = null;
+  vi.stubGlobal("localStorage", { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } });
+  try {
+    savePreferences(sanitisePreferences({ usbExport: { xdjR1Support: true } }));
+    expect(loadPreferences().usbExport.xdjR1Support).toBe(true);
+    savePreferences(sanitisePreferences({ usbExport: { xdjR1Support: false } }));
+    expect(loadPreferences().usbExport.xdjR1Support).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+
+});
+
+describe("browseRowScale (#575 rig capture of rekordbox 7.2.14)", () => {
+  it("is 1 at both default stops and matches the captured pixel ratios within 0.02", () => {
+    expect(browseRowScale(BROWSE_SCALE_DEFAULT, BROWSE_SCALE_DEFAULT)).toBe(1);
+    // Font Size 4 vs default at smallest Line Space: 43px / 23px.
+    expect(browseRowScale(4, BROWSE_SCALE_DEFAULT)).toBeCloseTo(43 / 23, 1);
+    expect(Math.abs(browseRowScale(4, 2) - 43 / 23)).toBeLessThan(0.02);
+    expect(Math.abs(browseRowScale(0, 2) - 15 / 23)).toBeLessThan(0.02);
+    // Line Space 4 vs 0: 22px / 15px.
+    expect(Math.abs(browseRowScale(2, 4) / browseRowScale(2, 0) - 22 / 15)).toBeLessThan(0.02);
+    expect(browseRowScale(99, 99)).toBe(1);
   });
 });

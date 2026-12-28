@@ -39,7 +39,7 @@ use serde_json::{json, Value as Json};
 use tauri::{AppHandle, Manager};
 
 use super::model::{self, ScriptValue, TrackEdit, TrackKey};
-use super::{Bridge, ScriptError, ANSWER_TIMEOUT, EXPORT_TIMEOUT};
+use super::{run_bounded, Bridge, ScriptError, ANSWER_TIMEOUT, EXPORT_TIMEOUT, WRITE_TIMEOUT};
 use crate::state::AppState;
 
 /// The application, for the Objective-C entry points, which are handed
@@ -64,6 +64,14 @@ pub fn install(app: &AppHandle) {
         RbxAddCommand::class(),
         RbxRemoveCommand::class(),
         RbxExportCommand::class(),
+        RbxImportCommand::class(),
+        RbxMyTagCatalogCommand::class(),
+        RbxWaveformCommand::class(),
+        RbxRemoveCollectionCommand::class(),
+        RbxReadMyTagsCommand::class(),
+        RbxAddMyTagsCommand::class(),
+        RbxRemoveMyTagsCommand::class(),
+        RbxReorderMyTagsCommand::class(),
     );
     extend_application();
 }
@@ -508,6 +516,12 @@ define_class!(
             track_specifier(self.mtm(), self.ivars().id, self.ivars().playlist)
         }
 
+        #[unsafe(method_id(scriptReadMyTags:))]
+        fn script_read_my_tags(&self, command: &NSScriptCommand) -> Option<Retained<AnyObject>> {
+            once(command, read_my_tags);
+            None
+        }
+
         #[unsafe(method_id(scriptLoad:))]
         fn script_load(&self, command: &NSScriptCommand) -> Option<Retained<AnyObject>> {
             once(command, load);
@@ -575,7 +589,7 @@ fn edit_track(id: u64, edit: TrackEdit) {
                 done(crate::commands::set_track_color(app.clone(), state, vec![track], Some(color)).await)
             }
             TrackEdit::Field(field, value) => {
-                done(crate::details::set_track_field(app.clone(), state, vec![track], field.to_owned(), value, None).await)
+                done(crate::details::set_track_field(app.clone(), state, vec![track], field.to_owned(), value, None, None).await)
             }
         }
     });
@@ -826,19 +840,23 @@ fn insert_playlist(value: &AnyObject, parent: String, index: Option<NSUInteger>)
         let app = app()?;
         let written = Arc::new(StdMutex::new(None::<String>));
         let into = Arc::clone(&written);
-        let under = parent.clone();
-        crate::commands::edit(app.clone(), app.state(), "create_playlist", crate::commands::Touched::Playlists, move |w| {
-            let id = if folder { w.create_folder(&name, &under)? } else { w.create_playlist(&name, &under)? };
+        let under = parent;
+        // One Undo step, as the window's Create New Playlist (#500): the
+        // place it is made at is part of the same entry.
+        let (attribute, label) = if folder {
+            (rbl_db::write::ATTRIBUTE_FOLDER, "Create Folder")
+        } else {
+            (rbl_db::write::ATTRIBUTE_PLAYLIST, "Create Playlist")
+        };
+        crate::commands::recorded_edit(app.clone(), app.state(), "create_playlist", crate::commands::Touched::Playlists, label, move |w| {
+            let (id, made) = w.create_with_undo(&name, &under, attribute, index)?;
             if let Ok(mut slot) = into.lock() {
                 *slot = Some(id);
             }
-            Ok(())
+            Ok(crate::state::LibraryEdit::CreatePlaylist(made))
         })
         .await?;
         let id: u64 = written.lock().ok().and_then(|slot| slot.clone()).and_then(|id| id.parse().ok()).unwrap_or(0);
-        if let Some(index) = index {
-            crate::commands::move_playlist(app.clone(), app.state(), id.to_string(), parent, Some(index)).await?;
-        }
         Ok(ScriptValue::Playlist(id))
     });
     // `make` answers with the object it built, which now names the playlist
@@ -856,7 +874,7 @@ async fn delete_work(id: u64) -> Result<ScriptValue, ScriptError> {
 async fn add_work(playlist: u64, tracks: Vec<u64>) -> Result<ScriptValue, ScriptError> {
     let app = app()?;
     let tracks = tracks.iter().map(u64::to_string).collect();
-    done(crate::commands::add_tracks_to_playlist(app.clone(), app.state(), playlist.to_string(), tracks, None).await)
+    done(crate::commands::add_tracks_to_playlist(app.clone(), app.state(), playlist.to_string(), tracks, None, None).await)
 }
 
 async fn remove_work(playlist: u64, tracks: Vec<u64>) -> Result<ScriptValue, ScriptError> {
@@ -866,7 +884,7 @@ async fn remove_work(playlist: u64, tracks: Vec<u64>) -> Result<ScriptValue, Scr
 }
 
 /// Makes a library change a key-value setter or container asked for, and
-/// waits for it on the main thread.
+/// waits for it on the main thread, for at most [`WRITE_TIMEOUT`].
 ///
 /// Not suspended, as a command is: Cocoa calls a setter once per object in
 /// `set rating of every track whose …`, and a command suspended inside one
@@ -882,18 +900,18 @@ where
         fail(&e);
         return None;
     }
-    let (sender, outcome) = std::sync::mpsc::channel();
-    tauri::async_runtime::spawn(async move {
-        let _ = sender.send(work.await);
-    });
-    match outcome.recv() {
-        Ok(Ok(value)) => Some(value),
-        Ok(Err(e)) => {
+    // On a thread of its own, and not for ever: the main thread waits here, so
+    // a write that stalled would otherwise take every later Apple Event down
+    // with it (#1322).
+    match run_bounded(WRITE_TIMEOUT, move || tauri::async_runtime::block_on(work)) {
+        Some(Ok(value)) => Some(value),
+        Some(Err(e)) => {
             fail(&e);
             None
         }
-        Err(_) => {
-            fail(&ScriptError::failed("The change did not finish."));
+        None => {
+            tracing::warn!("a script's library change did not finish in time");
+            fail(&ScriptError::failed("The change did not finish in time. It may still complete."));
             None
         }
     }
@@ -1427,6 +1445,162 @@ fn export(command: &NSScriptCommand) {
     });
 }
 
+define_class!(
+    // SAFETY: NSScriptCommand is meant to be subclassed, and this adds no ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxImportCommand"]
+    struct RbxImportCommand;
+
+    impl RbxImportCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, import_folder);
+            None
+        }
+    }
+);
+
+/// `import` *folder*: the window's drop of a folder on Playlists, so the
+/// import, the playlist, a name clash and Auto Analysis go as a drop does.
+fn import_folder(command: &NSScriptCommand) {
+    let ScriptValue::File(path) = from_objc(command.directParameter().as_deref()) else {
+        return fail(&ScriptError::wrong_type("Say which folder: `import POSIX file \"/path/to/folder\"`."));
+    };
+    if !path.is_dir() {
+        return fail(&ScriptError::no_such_object(format!("There is no folder at {}.", path.display())));
+    }
+    if let Err(e) = bridge().and_then(|bridge| bridge.refuse_if_protected()) {
+        return fail(&e);
+    }
+    ask_window("library.importFolder", json!({ "path": path.to_string_lossy() }), |_, _| ScriptValue::Missing);
+}
+
+define_class!(
+    // SAFETY: NSScriptCommand is designed for subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxRemoveCollectionCommand"]
+    struct RbxRemoveCollectionCommand;
+    impl RbxRemoveCollectionCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, |command| {
+                let ScriptValue::Text(request) = from_objc(command.directParameter().as_deref()) else {
+                    return fail(&ScriptError::wrong_type("Supply a checked removal request as JSON text."));
+                };
+                defer(async move { super::collection::remove(app()?.clone(), &request).await });
+            });
+            None
+        }
+    }
+);
+
+// --------------------------------------------------------- My Tag automation
+
+define_class!(
+    // SAFETY: NSScriptCommand is designed for subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxMyTagCatalogCommand"]
+    struct RbxMyTagCatalogCommand;
+
+    impl RbxMyTagCatalogCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, |_| defer(async { super::my_tags::catalog(state()?).await }));
+            None
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSScriptCommand is designed for subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxReadMyTagsCommand"]
+    struct RbxReadMyTagsCommand;
+
+    impl RbxReadMyTagsCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, read_my_tags);
+            None
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSScriptCommand is designed for subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxAddMyTagsCommand"]
+    struct RbxAddMyTagsCommand;
+
+    impl RbxAddMyTagsCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, |command| change_my_tags(command, "to", rbl_db::write::MyTagOperation::Add));
+            None
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSScriptCommand is designed for subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxRemoveMyTagsCommand"]
+    struct RbxRemoveMyTagsCommand;
+
+    impl RbxRemoveMyTagsCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, |command| change_my_tags(command, "from", rbl_db::write::MyTagOperation::Remove));
+            None
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSScriptCommand is designed for subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxReorderMyTagsCommand"]
+    struct RbxReorderMyTagsCommand;
+
+    impl RbxReorderMyTagsCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, |command| {
+                match super::my_tags::tag_ids(from_objc(command.directParameter().as_deref())) {
+                    Ok(order) => defer(async move { super::my_tags::reorder(app()?.clone(), order).await }),
+                    Err(error) => fail(&error),
+                }
+            });
+            None
+        }
+    }
+);
+
+fn read_my_tags(command: &NSScriptCommand) {
+    let objects = direct(command);
+    let [object] = objects.as_slice() else {
+        return fail(&ScriptError::wrong_type("Read My Tags from exactly one track at a time."));
+    };
+    let Some(track) = object.downcast_ref::<RbxTrack>() else {
+        return fail(&ScriptError::no_such_object("Say which track to read."));
+    };
+    let track = track.ivars().id.to_string();
+    defer(async move { super::my_tags::assigned(state()?, track).await });
+}
+
+fn change_my_tags(command: &NSScriptCommand, key: &str, operation: rbl_db::write::MyTagOperation) {
+    let tags = match super::my_tags::tag_ids(from_objc(command.directParameter().as_deref())) {
+        Ok(tags) => tags,
+        Err(error) => return fail(&error),
+    };
+    let Some(track) = argument(command, key).and_then(|value| {
+        value.downcast_ref::<RbxTrack>().map(|track| track.ivars().id.to_string())
+    }) else {
+        return fail(&ScriptError::no_such_object("Say which track to update."));
+    };
+    defer(async move { super::my_tags::update(app()?.clone(), track, tags, operation).await });
+}
+
 // ------------------------------------------------------- the application
 
 /// Adds the dictionary's application keys to `NSApplication`.
@@ -1633,3 +1807,22 @@ extern "C-unwind" fn app_set_link_export(_: &AnyObject, _: Sel, value: *mut AnyO
 extern "C-unwind" fn app_rekordbox_running(_: &AnyObject, _: Sel) -> *mut AnyObject {
     returned(Some(any(NSNumber::numberWithBool(rbl_db::is_rekordbox_running()))))
 }
+
+define_class!(
+    // SAFETY: NSScriptCommand supports subclassing; no additional ivars.
+    #[unsafe(super(NSScriptCommand, NSObject))]
+    #[name = "RbxWaveformCommand"]
+    struct RbxWaveformCommand;
+    impl RbxWaveformCommand {
+        #[unsafe(method_id(performDefaultImplementation))]
+        fn perform(&self) -> Option<Retained<AnyObject>> {
+            once(self, |command| {
+                let ScriptValue::Text(request) = from_objc(command.directParameter().as_deref()) else {
+                    return fail(&ScriptError::wrong_type("Supply a waveform request as JSON text."));
+                };
+                defer(async move { super::waveform::overview(state()?, request).await });
+            });
+            None
+        }
+    }
+);

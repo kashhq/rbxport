@@ -5,8 +5,11 @@
 //! them against a mock app and a fixture library, the way the webview does
 //! against the real one.
 
+pub mod appimage_wayland;
+pub mod webkit_baseline;
 mod windowfit;
 mod file_drop;
+mod system_dates;
 mod file_drag;
 mod startup;
 mod screen_cache;
@@ -14,12 +17,16 @@ mod sentry;
 #[cfg(test)]
 mod test_stick;
 pub mod analysis;
+mod analysis_extensions;
+mod analysis_pipeline;
 pub mod commands;
+mod pcm_window;
 mod usb_import;
 pub mod cues;
 pub mod details;
 pub mod grid;
 mod key_tag;
+mod tag_write;
 mod durable;
 mod backups;
 mod backup_copy;
@@ -40,14 +47,18 @@ mod log_window;
 pub mod menu;
 pub mod player;
 pub mod preview;
+mod path_mappings;
 mod preferences;
 mod browse_settings;
 mod protocol;
 mod relocate;
+mod missing_files;
+mod missing_files_request;
 mod sync_window;
 mod report;
 mod scripting;
 mod device_settings;
+mod jog_image;
 pub mod dto;
 mod error;
 pub mod state;
@@ -77,6 +88,13 @@ use tauri::Manager;
 /// files.
 fn cache_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     use tauri::Manager as _;
+    // The snapshot holds resolved paths. Explicit path mappings
+    // (`path_mappings`) change them, and a snapshot built under other rules
+    // would serve the wrong files, so with rules in force the library is
+    // read and no snapshot is read or written. No rules, no change.
+    if !rbl_db::path_map::active().is_empty() {
+        return None;
+    }
     Some(app.path().app_cache_dir().ok()?.join("library.snapshot"))
 }
 
@@ -89,6 +107,8 @@ fn schema_key(db_version: Option<i64>) -> u32 {
 pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let started = std::time::Instant::now();
+        // The saved explicit path mappings, before any path is resolved.
+        path_mappings::activate_saved(app.state::<Arc<state::AppState>>().backup_dir());
         if let Ok(location) = rbl_db::detect() {
             if let Err(e) = backups::recover(app.state::<Arc<state::AppState>>().backup_dir(), &location) {
                 report_problem(&app, dto::LibraryProblemDto::Failed { message: e.to_string() });
@@ -109,7 +129,6 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                     return;
                 }
                 let db_version = db.schema().db_version;
-                let location = db.location().clone();
                 let master_db = db.location().master_db.clone();
                 // Reading 38,681 rows out of SQLCipher is 543 ms of the 680 ms
                 // a start costs, and none of it gets faster — the work is the
@@ -133,20 +152,38 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         if moved > 0 {
                             tracing::debug!(moved, "cloud track files moved since the snapshot");
                         }
+                        // The colour names are not in the snapshot: a rename
+                        // touches no row its fingerprint counts.
+                        match rbl_index::read_color_names(&db) {
+                            Ok(names) => library.set_color_names(names),
+                            Err(e) => tracing::warn!(error = %e, "could not read the colour names"),
+                        }
                         let load_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        tracing::debug!(tracks = library.len(), load_ms, "library from cache");
-                        let read_only = rbl_db::is_rekordbox_running();
-                        app.state::<Arc<AppState>>().set_library(
-                            library, read_only, db_version, load_ms, location,
+                        tracing::debug!(
+                            tracks = library.len(),
+                            load_ms,
+                            elapsed_ms = startup::elapsed_ms().unwrap_or(0),
+                            "library from cache"
                         );
+                        let read_only = rbl_db::is_rekordbox_running();
+                        if let Err(e) = app.state::<Arc<AppState>>()
+                            .set_library_from_db(library, read_only, load_ms, &db)
+                        {
+                            report_problem(&app, dto::LibraryProblemDto::Failed { message: e.message });
+                            return;
+                        }
                         let _ = tauri::Emitter::emit(&app, "library:ready", ());
                         return;
                     }
                 }
                 // A second read-only handle allows cues to overlap metadata.
                 // Failure falls back to the single-connection loader.
-                let cue_reader = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).ok();
+                let cue_reader = db.opened_file().and_then(|owner| {
+                    rbl_db::Library::open(db.location().clone(), rbl_db::OpenMode::ReadOnly)
+                        .ok()
+                        .filter(|cue_reader| cue_reader.opened_file() == Some(owner))
+                });
                 match rbl_index::load_with_cue_reader(&db, cue_reader) {
                     Ok((library, stats)) => {
                         let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -155,13 +192,18 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                             playlists = stats.playlists,
                             heap_mb = stats.heap_bytes / 1_048_576,
                             load_ms,
+                            elapsed_ms = startup::elapsed_ms().unwrap_or(0),
                             "library loaded"
                         );
                         // Writes are gated on rekordbox not running, which we
                         // re-check per transaction; the banner reflects it now.
                         let read_only = rbl_db::is_rekordbox_running();
-                        app.state::<Arc<AppState>>()
-                            .set_library(library, read_only, db_version, load_ms, location);
+                        if let Err(e) = app.state::<Arc<AppState>>()
+                            .set_library_from_db(library, read_only, load_ms, &db)
+                        {
+                            report_problem(&app, dto::LibraryProblemDto::Failed { message: e.message });
+                            return;
+                        }
                         let _ = tauri::Emitter::emit(&app, "library:ready", ());
 
                         // Written after the interface is live, and only if the
@@ -321,6 +363,13 @@ fn window_geometry() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 fn fit_window<R: tauri::Runtime>(window: &tauri::Window<R>) {
     use tauri::{PhysicalPosition, PhysicalSize};
 
+    // Windows' maximized outer frame extends beyond the work area. Moving or
+    // resizing it clears maximization in Tao, undoing the restored state.
+    // An unreadable state is also a reason to leave native geometry alone.
+    if !matches!(window.is_maximized(), Ok(false)) {
+        return;
+    }
+
     // The monitor the window is on, or the primary one when it is off every
     // screen and Tauri cannot say which it belongs to.
     let monitor = match window.current_monitor() {
@@ -393,6 +442,14 @@ pub fn run() {
     let _sentry = sentry::install();
 
     let mut context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    if crate::test_port::data_store().is_some() {
+        for window in &mut context.config_mut().app.windows {
+            // The installed runtime's From<WindowConfig> does not forward
+            // data_store_identifier. Build explicitly below with the setter.
+            window.create = false;
+        }
+    }
     if let Some(args) = browser_args() {
         tracing::debug!(port = %std::env::var(DEVTOOLS_PORT_ENV).unwrap_or_default(), "webview remote debugging on");
         for window in &mut context.config_mut().app.windows {
@@ -426,6 +483,7 @@ pub fn run() {
         .manage(Arc::new(crate::preview::Preview::default()))
         .manage(Arc::new(crate::grid::GridEditor::default()))
         .manage(Arc::new(crate::update::Updates::default()))
+        .manage(Arc::new(crate::missing_files_request::Requests::default()))
         .manage(crate::test_port::TestPort::default())
         .setup(|app| {
             // The system webview runs the whole interface, and on macOS its
@@ -434,10 +492,30 @@ pub fn run() {
             // will not run in it leaves nothing on screen to report from, so
             // the log is where the version has to be.
             match tauri::webview_version() {
-                Ok(version) => tracing::info!(%version, "webview"),
+                Ok(version) => {
+                    tracing::info!(%version, "webview");
+                    if let Some(message) = webkit_baseline::warning(&version) {
+                        tracing::warn!("{message}");
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "could not read the webview's version"),
             }
             screen_cache::initialize(app.handle());
+            // A write outside the library history (a player over LINK, a cue,
+            // analysis) that ends its Redo branch updates the Edit menu.
+            {
+                let handle = app.handle().clone();
+                app.state::<Arc<AppState>>().on_history_changed(move || {
+                    commands::announce_history(&handle, handle.state::<Arc<AppState>>().inner());
+                });
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(store) = crate::test_port::data_store() {
+                let config = app.config().app.windows.iter().find(|window| window.label == MAIN_WINDOW)
+                    .ok_or_else(|| std::io::Error::other("desktop test main window config is missing"))?;
+                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .incognito(false).data_store_identifier(store).build()?;
+            }
             // Listens only in a debug build asked to (`RBXPORT_TEST_PORT`).
             crate::test_port::start(app.handle());
             // AppleScript: the bridge to the window, and on macOS the
@@ -482,6 +560,9 @@ pub fn run() {
         // the process stayed alive showing nothing but Preferences (0.5.1 on
         // Windows, where the main window's close box is the way out).
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                window.app_handle().state::<Arc<crate::missing_files_request::Requests>>().window_closed(window.label());
+            }
             if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 for label in [crate::preferences::WINDOW, crate::sync_window::WINDOW, crate::log_window::WINDOW] {
                     if let Some(extra) = window.app_handle().get_webview_window(label) {
@@ -507,14 +588,20 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             browse_settings::rekordbox_browse_settings,
+            browse_settings::rekordbox_view_colours,
+            browse_settings::set_hot_cue_colour,
             startup::startup_milestone,
             startup::show_window,
+            missing_files::open_missing_files,
+            missing_files::missing_files_ready,
             screen_cache::remember_screen_assets,
             file_drop::dropped_file_paths,
             file_drag::drag_tracks,
             menu::set_history_menu,
             menu::set_menu_labels,
+            menu::set_keyboard_capture,
             menu::set_menu_enabled,
+            menu::set_menu_targets,
             commands::library_summary,
             commands::disable_read_only,
             new_library::library_problem,
@@ -523,12 +610,14 @@ pub fn run() {
             new_library::database_drives,
             new_library::switch_library,
             commands::playlist_tree,
+            commands::playlist_tree_snapshot,
             commands::open_view,
             commands::fetch_rows,
             commands::view_ids_in_range,
             commands::track_waveform,
             commands::track_pcm_waveform,
             analysis::analyse_track,
+            analysis::analysis_stages,
             analysis::edit_phrase,
             commands::reload_library,
             // Editing. Every one of these is refused while rekordbox is
@@ -553,12 +642,15 @@ pub fn run() {
             commands::deck_unload,
             commands::deck_play,
             commands::deck_set_loop,
+            commands::deck_move_loop,
+            commands::deck_set_active_loop,
             commands::deck_loop_active,
             commands::deck_clear_loop,
             commands::deck_play_after,
             commands::deck_pause,
             commands::deck_seek,
             commands::deck_move,
+            commands::deck_move_grid,
             commands::deck_scrub_begin,
             commands::deck_scrub_to,
             commands::deck_scrub_end,
@@ -577,6 +669,7 @@ pub fn run() {
             commands::master_limiter,
             commands::set_master_limiter,
             update::check_for_update,
+            update::set_update_channel,
             update::ready_update,
             update::download_update,
             update::restart_to_update,
@@ -597,6 +690,7 @@ pub fn run() {
             commands::preview_stop,
             commands::preview_state,
             commands::track_cues,
+            device_library::device_track_cues,
             // The GRID panel: every one rewrites the track's analysis files
             // and is refused while rekordbox runs, like the edits above.
             grid::grid_state,
@@ -604,16 +698,29 @@ pub fn run() {
             grid::grid_undo,
             grid::grid_redo,
             grid::grid_lock,
+            grid::any_analysis_locked,
+            grid::any_analysis_unlocked,
             commands::track_phrases,
             commands::track_vocals,
             relocate::missing_tracks,
+            relocate::track_missing,
+            relocate::sort_missing_tracks,
             relocate::remove_missing_tracks,
             commands::unanalysed_tracks,
             commands::find_duplicates,
+            commands::merge_duplicates,
             commands::import_files,
             commands::import_folder_playlist,
             commands::relocate_track,
+            path_mappings::get_path_mappings,
+            path_mappings::discover_path_roots,
+            path_mappings::preview_path_mappings,
+            path_mappings::save_path_mappings,
+            path_mappings::plan_mapped_path_write,
+            path_mappings::write_mapped_paths,
             relocate::auto_relocate,
+            relocate::cancel_auto_relocate,
+            relocate::begin_browser_relocation,
             relocate::relocation_targets,
             relocate::relocate_by_location,
             preferences::open_preferences,
@@ -631,13 +738,17 @@ pub fn run() {
             usb_import::import_usb,
             device_settings::reference_stick_settings,
             commands::create_playlist,
+            commands::create_playlist_with_result,
             commands::smart_rule,
             commands::create_smart_playlist,
             commands::set_smart_rule,
             commands::create_folder,
             commands::rename_playlist,
             commands::move_playlist,
+            commands::sort_playlist_items,
             commands::delete_playlist,
+            commands::delete_playlist_children,
+            commands::playlist_deletion_context,
             commands::undo_edit,
             commands::redo_edit,
             commands::add_tracks_to_playlist,
@@ -670,6 +781,10 @@ pub fn run() {
             commands::open_url,
             commands::reset_play_count,
             commands::record_play,
+            commands::loaded_rows,
+            commands::played_tracks,
+            commands::reset_played_tracks,
+            commands::set_reset_link_colors_on_exit,
             commands::remove_from_history,
             commands::remove_from_collection,
             commands::reorder_playlist,
@@ -682,10 +797,26 @@ pub fn run() {
             cues::move_hot_cue,
             cues::set_cue_colour,
             cues::set_cue_comment,
+            cues::set_active_loop,
+            cues::clear_duplicate_hot_cue,
             cues::delete_cue,
             cues::convert_memory_cues_to_hot,
             commands::filter_values,
             device_settings::device_settings,
+            device_settings::inspect_device_catalogs,
+            device_settings::catalog_backups::device_catalog_backups,
+            device_settings::catalog_backups::backup_device_catalogs,
+            device_settings::catalog_backups::preview_device_catalog_restore,
+            device_settings::catalog_backups::restore_device_catalogs,
+            device_settings::catalog_backups::recover_device_catalogs,
+            device_settings::catalog_backups::review_device_duplicates,
+            device_settings::catalog_backups::remove_device_duplicates,
+            device_settings::catalog_backups::apply_device_playlist_migration,
+            device_settings::device_backups::device_library_backups,
+            device_settings::device_backups::set_device_library_backup_on_eject,
+            device_settings::device_backups::backup_device_library,
+            device_settings::device_backups::restore_device_library,
+            jog_image::jog_image,
             device_settings::write_device_defaults,
             device_settings::save_device_settings,
             device_settings::ensure_device_library,
@@ -693,6 +824,9 @@ pub fn run() {
             explorer::explorer_children,
             device_library::device_libraries,
             device_library::device_playlist_edit,
+            device_library::device_playlist_add_files,
+            device_library::device_playlist_add_collection,
+            device_library::device_playlist_collection_tracks,
             device_library::device_playlist_duplicates,
             device_library::device_playlist_import,
             device_library::device_playlist_import_plan,
@@ -700,11 +834,22 @@ pub fn run() {
             // lists its dropdowns offer, and the fields it may write.
             details::track_details,
             details::selection_details,
+            details::track_playlists,
+            details::track_histories,
             details::track_lookups,
             details::set_track_field,
             details::add_artwork,
             details::add_playlist_artwork,
             details::set_my_tags,
+            details::selection_my_tags,
+            details::put_my_tag,
+            details::create_my_tag,
+            details::move_my_tag,
+            details::rename_my_tag,
+            details::delete_my_tag,
+            details::color_names,
+            details::set_color_name,
+            details::write_my_tag_comments,
             details::clear_artwork,
             // AppleScript's way into the window: it says it is listening,
             // answers what a script asked of it, and mirrors the

@@ -43,27 +43,32 @@ marked. Add to this list in the same change as the edit.
   `Channel::process` multiplies it into the crossfader gain before
   smoothing, so it sits after the PFL tap. Tested in our `tests/cue.rs`.
 - `src/app/App.tsx`: four `FLX:` lines: the `usePublishPerformSync` import
-  after the `nativeMenu` import; the lazy `PerformBridge` import after the
-  other `lazy(...)` dialogs; `usePublishPerformSync(synced)` right after the
-  `synced` state; `<Suspense fallback={null}><PerformBridge /></Suspense>`
+  after the `useNativeMenu` import; the lazy `PerformBridge` import after the
+  other `lazy(...)` dialogs; `usePublishPerformSync(sync.on)` right after the
+  `sync` state (`on` is the button's light; not `isFollowing`, which is false
+  on the master); `<Suspense fallback={null}><PerformBridge /></Suspense>`
   right after `<ConfirmHost />` in the render.
-- `src/lib/shortcuts.ts`: two `FLX:` lines in the `Action` union,
-  `"loadPlayer2"` after `"loadPlayer1"` and `"cueRelease"` after `"cue"`.
-  No key binds either.
-- `src/views/player/Player.tsx`: four `FLX:` lines: the `usePublishPerformDeck`
+- `src/lib/shortcuts.ts`: one `FLX:` line in the `Action` union,
+  `"cueRelease"` after `"cue"`. No key binds it. (`loadPlayer2` is
+  upstream's since v1.10.0.)
+- `src/views/player/Player.tsx`: three `FLX:` lines: the `usePublishPerformDeck`
   import after the CSS module import; `usePublishPerformDeck(deck, { cues, padMode })`
   right after `useTrackCues`; in `deckCommands`, `cueRelease` (calls
-  `dropCue`, what the cue key's keyup calls) after `cue`, and `loadPlayer2`
-  (Player B's twin of `loadPlayer1`) after `loadPlayer1`.
+  `dropCue`, what the cue key's keyup calls) after `cue`.
+- `scripts/check-bundle-size.ts` (1): 5 KB added to upstream's total-bundle
+  limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
 - `crates/README.md`: a `## Performance (fork)` table listing
   `rbl-controller`, marked `FLX:` on its heading.
 - The cue (headphone) bus, a second stereo pair on output lanes 3–4, opt-in
   through `StreamWish::cue`; the logic is ours in `crates/rbl-deck/src/cue.rs`
   and `tests/cue.rs`. `FLX:` lines per file:
-  - `crates/rbl-deck/src/sink.rs` (17): `Render` takes `Option<&mut [f32]>`
+  - `crates/rbl-deck/src/sink.rs` (14): `Render` takes `Option<&mut [f32]>`
     (the cue pair); `StreamWish` gains `cue: bool`; `configure()` calls
-    `cue::widen_for_cue` (widens only when `wish.cue`); `build()` takes the
-    flag and writes lanes 3–4 from the cue pair; `NullSink` passes `None`.
+    `cue::widen_for_cue` (widens only when `wish.cue`); `Taps` carries the
+    flag into `build()`, which calls `cue::write_cue_lanes` after upstream's
+    `write_output_channels`; `NullSink` passes `None`. A new upstream test
+    that builds a `Render` closure needs a second `_` argument: it fails to
+    compile without a textual conflict.
   - `crates/rbl-deck/src/mixer.rs` (9 of its 14; the other 5 are the
     channel fader above): `Channel::process` gains a pre-fader `tap`, the
     cue pair plus the deck's PFL flag; post-EQ samples are added into it at
@@ -92,12 +97,27 @@ Rules for an upstream-file edit:
 
 | upstream | type | synced | upstream commit |
 | --- | --- | --- | --- |
-| https://github.com/chrisle/rbxport.git (`main`) | tracking | v1.9.0+ (main 2026-10-18) | b739d369 |
+| https://github.com/chrisle/rbxport.git (`main`) | tracking | v1.14.1 (main 2026-12-23) | 54a81211c634cdeb2b263f94e4947c443046d513 |
 
 - 2026-11-02: forked at upstream `main` b739d369 ("test: cover the fixed beat
   jumps' seek end to end", 2026-10-18). Upstream's `dev` branch is its
   integration branch and is ahead of `main`; we track `main` (released
   state) and sync when upstream cuts a release.
+- 2026-12-28: merged v1.14.1, b739d369..54a81211 (1,116 commits, v1.10.0 to
+  v1.14.1), whole, nothing skipped. Five conflicts:
+  - `Player.tsx`, `shortcuts.ts`: upstream now ships `loadPlayer2`; ours dropped.
+  - `App.tsx`: `synced` became `SyncState`; the LED hook reads `sync.on`.
+    The other two were neighbouring imports.
+  - `sink.rs`: upstream split out `Taps` and `write_output_channels`; the cue
+    bus now hangs off both, so the four `build` calls are upstream's again.
+  - `rbl-deck/src/lib.rs`: a neighbouring import.
+
+## Known gaps against upstream
+
+- Upstream (v1.12+) hands MASTER to the other deck when the crossfader or a
+  trim takes the master off air, as reported by the on-screen `MixerStrip`.
+  The controller's crossfader and trims go straight to the engine, so the UI
+  does not see them and that handoff does not happen from the hardware.
 
 ## Notes
 

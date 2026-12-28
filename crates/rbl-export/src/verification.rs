@@ -2,6 +2,9 @@ use crate::{snapshot::{Library, Snapshot}, Result};
 use std::{collections::BTreeSet, path::Path};
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
+    /// Independent read-only check of the removable-media catalog family.
+    /// Staged publication verifies only the player catalogs it writes.
+    pub catalogs: Option<crate::catalogs::CatalogInspection>,
     pub parsed: bool,
     pub tracks: usize,
     pub playlists: usize,
@@ -22,6 +25,7 @@ impl VerifyReport {
     }
 }
 pub fn verify(root: &Path) -> Result<VerifyReport> {
+    crate::r1::verify(root)?;
     let snapshot = Snapshot::read(root)?;
     let mut report = verify_staged(root, root, &snapshot, &BTreeSet::new())?;
     if let Some(manifest) = crate::Manifest::load(root) {
@@ -63,6 +67,7 @@ pub fn verify_content(root: &Path) -> Result<VerifyReport> {
 /// both database formats readable and equivalent without rereading every
 /// analysis file from slow removable media.
 pub fn verify_databases(root: &Path) -> Result<VerifyReport> {
+    crate::r1::verify(root)?;
     let snapshot = Snapshot::read(root)?;
     let mut report = VerifyReport::default();
     let (Some(legacy), Some(one)) = (&snapshot.legacy, &snapshot.one) else {
@@ -132,6 +137,22 @@ pub(crate) fn verify_staged_incremental(
         report.errors.push("Duplicate track IDs".into());
     }
     verify_assets(root, legacy, &resolve, absent, trusted, &mut report)?;
+    let art = snapshot.playlist_artwork.iter().map(|(&id, path)| ("playlist", id, path.as_deref()))
+        .chain(snapshot.album_artwork_by_track.iter().map(|(&id, path)| ("album", id, path.as_deref())))
+        .chain(snapshot.hot_cue_banks.banks.iter().filter_map(|bank| match &bank.artwork {
+            crate::snapshot::HotCueBankArtwork::Path(path) => Some(("Hot Cue Bank", bank.id, Some(path.as_str()))),
+            crate::snapshot::HotCueBankArtwork::Missing => Some(("Hot Cue Bank", bank.id, None)),
+            _ => None,
+        }));
+    for (kind, id, path) in art {
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            if !resolve(path)?.is_file() {
+                report.errors.push(format!("Missing OneLibrary {kind} artwork: {path}"));
+            }
+        } else {
+            report.errors.push(format!("Missing OneLibrary artwork reference in {kind} artwork for row {id}"));
+        }
+    }
     let playlists: BTreeSet<_> = legacy.playlists.iter().map(|p| p.id).collect();
     for p in &legacy.playlists {
         if p.parent != 0
@@ -216,14 +237,14 @@ fn verify_track_records(root: &Path, errors: &mut Vec<String>) -> Result<()> {
     let bytes = std::fs::read(pdb_path)?;
     let pdb = rbl_pdb::Pdb::parse(&bytes)
         .map_err(|e| crate::ExportError::Conflict(format!("Invalid Device Library: {e}")))?;
-    let one = rbl_onelibrary::ExportLibrary::open_read_only(&root.join(crate::export_root_name(root)?).join("rekordbox/exportLibrary.db"))
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?;
-    let mut query = one.connection().prepare("SELECT content_id, COALESCE(isHotCueAutoLoadOn,0) FROM content")
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?;
+    let one_path = root.join(crate::export_root_name(root)?).join("rekordbox/exportLibrary.db");
+    let copy = crate::snapshot::open_catalog_copy(&one_path)?;
+    let mut query = copy.database().connection().prepare("SELECT content_id, COALESCE(isHotCueAutoLoadOn,0) FROM content")
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
     let flags = query.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?)))
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?
         .collect::<std::result::Result<std::collections::BTreeMap<_,_>,_>>()
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?;
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
     if let Some(table) = pdb.table(rbl_pdb::PageType::Tracks) {
         for row in pdb.rows(table) {
             let id = pdb.u4_at(row, 0x48);
@@ -239,7 +260,12 @@ fn verify_track_records(root: &Path, errors: &mut Vec<String>) -> Result<()> {
             }
             let filename = pdb.string_ref(row, 0x5e + 19 * 2);
             let expected = rbl_pdb::rows::audio_file_type(&filename);
-            if expected != 0 && pdb.u2_at(row, 0x5a) != expected {
+            let actual = pdb.u2_at(row, 0x5a);
+            // Older RBXport exports labeled standalone AAC as M4A. Keep those
+            // readable; a normal database rebuild writes the dedicated AAC type.
+            let legacy_aac = expected == 2 && actual == 4;
+            let alac = expected == 4 && actual == 6;
+            if expected != 0 && actual != expected && !legacy_aac && !alac {
                 errors.push(format!("Track {id}: DeviceSQL audio format does not match {filename}"));
             }
         }
@@ -269,8 +295,21 @@ fn verify_assets(
             report.missing_audio.push(track.path.clone());
         }
         if !track.analysis.is_empty() {
-            let expected = format!("{}/ANLZ0000.DAT", crate::analysis_directory(&track.path, crate::export_root_name(root)?));
-            if track.analysis != expected {
+            let directory = crate::analysis_directory(&track.path, crate::export_root_name(root)?);
+            let expected = format!("{directory}/ANLZ0000.DAT");
+            // Or the slot rekordbox gave a track whose directory another
+            // track already had (`crate::anlz_slot`): its `PPTH`, checked
+            // below, is how a player tells the two apart. Any `ANLZnnnn` is
+            // accepted although the players read only `ANLZ0000` to
+            // `ANLZ0010` [OBS static: XDJ-R1 native reader]: whether
+            // rekordbox ever writes a slot above 0010 is [UNKNOWN] (a stick
+            // with eleven tracks hashing to one directory would settle it),
+            // and refusing one would fail every sync to a stick rekordbox
+            // wrote that way, while this export never writes a slot itself.
+            let in_slot = track.analysis.strip_prefix(directory.as_str()).and_then(|rest| rest.strip_prefix('/'))
+                .and_then(|name| name.strip_suffix(".DAT"))
+                .is_some_and(crate::anlz_slot);
+            if track.analysis != expected && !in_slot {
                 report.errors.push(format!("Analysis path is not discoverable by the CDJ: {} (expected {expected})", track.analysis));
             }
             let base = Path::new(&track.analysis);
@@ -356,5 +395,26 @@ mod tests {
         let one = Library { tracks: vec![], playlists: vec![Playlist { tracks: vec![1], ..playlist }] };
         assert_eq!(disagreement(&legacy, &one), "Device Library and OneLibrary disagree on playlist 'Warm up'");
         assert_eq!(disagreement(&legacy, &Library::default()), "Device Library and OneLibrary disagree: playlist 'Warm up' is only in export.pdb");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "disposable read-error fixtures fail immediately on setup errors")]
+mod read_error_tests {
+    #[test]
+    fn the_track_record_read_back_reports_an_unreadable_flag_as_a_read_and_writes_nothing() {
+        let source = tempfile::tempdir().unwrap();
+        let audio = source.path().join("a.mp3");
+        std::fs::write(&audio, [3; 128]).unwrap();
+        let tracks = vec![crate::SourceTrack { id: 1, source_path: audio, title: "T".into(), ..Default::default() }];
+        let root = tempfile::tempdir().unwrap();
+        crate::export(root.path(), &tracks, &[]).unwrap();
+        let database = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        rbl_onelibrary::playlists::open_read_write(&database).unwrap().execute_batch("UPDATE content SET isHotCueAutoLoadOn='x'").unwrap();
+        let before = std::fs::read(&database).unwrap();
+        let error = super::verify_track_records(root.path(), &mut Vec::new()).err().unwrap();
+        assert!(matches!(error, crate::ExportError::OneLibraryRead(_)), "{error:?}");
+        assert!(!error.to_string().contains("write"), "{error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
     }
 }

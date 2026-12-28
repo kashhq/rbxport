@@ -14,6 +14,7 @@
  * refs are the frame loop's: it writes transforms straight into them, which
  * is why the head and the position bar are not rendered from state.
  */
+import { HoverTarget } from "@/components/HoverTarget";
 import { memo } from "react";
 
 import type { Cue, DeckId, RowDto } from "@/ipc/types";
@@ -22,15 +23,18 @@ import { EjectIcon, RecordIcon } from "@/components/icons";
 import type { BeatGrid } from "@/lib/player";
 import { TempoToggle } from "./TempoToggle";
 import { TimeReadouts, type PositionSource } from "./TimeReadouts";
+import type { PressProps } from "./usePress";
 import { CueMarkers, OverviewTempoMarkers } from "./Player";
 import { WaveformDetail } from "./WaveformDetail";
 import { RatingStar } from "@/components/RatingStar";
 import styles from "./SimplePlayer.module.css";
 import { usePreferences, useTooltip } from "@/store/usePreferences";
-import { formatKey } from "@/lib/preferences";
+import { browserKeyDisplay, formatKey } from "@/lib/preferences";
 
 export interface SimplePlayerProps {
   track: RowDto | null;
+  /** A successful explicit Load also retries a missing overview. */
+  loadIntent: number;
   deck: DeckId;
   /** The deck's own element, for the shell's "who has the keyboard" check. */
   shell: React.RefObject<HTMLElement | null>;
@@ -53,15 +57,14 @@ export interface SimplePlayerProps {
   grid: BeatGrid;
   /** Where CUE returns to, in seconds: the amber triangle under the overview. */
   cuePoint: number;
+  cueColour?: string | undefined;
   /** The overview's element and its measured size, for the canvas. */
   overviewRef: React.Ref<HTMLDivElement>;
   overview: { width: number; height: number };
   /** Written by the frame loop, not rendered. */
   overviewHead: React.RefObject<HTMLSpanElement | null>;
   scrubFill: React.RefObject<HTMLDivElement | null>;
-  onScrubStart: (event: React.PointerEvent<HTMLDivElement>) => void;
-  onScrubMove: (event: React.PointerEvent<HTMLDivElement>) => void;
-  onScrubEnd: (event: React.PointerEvent<HTMLDivElement>) => void;
+  scrubPress: PressProps;
   onEject?: (() => void) | undefined;
   onLoadSelected?: (() => void) | undefined;
   /** Whether the track has a waveform to draw, finished or being drawn. */
@@ -69,14 +72,14 @@ export interface SimplePlayerProps {
 }
 
 export const SimplePlayer = memo(function SimplePlayer({
-  track, deck, shell, armed, droppable, onDragOver, onDrop,
-  playing, idle, onToggle, positionSource, total, bpmX100, baseBpmX100, onBpmChange, cues, grid, cuePoint,
-  overviewRef, overview, overviewHead, scrubFill, onScrubStart, onScrubMove, onScrubEnd,
+  track, loadIntent, deck, shell, armed, droppable, onDragOver, onDrop,
+  playing, idle, onToggle, positionSource, total, bpmX100, baseBpmX100, onBpmChange, cues, grid, cuePoint, cueColour,
+  overviewRef, overview, overviewHead, scrubFill, scrubPress,
   onEject, onLoadSelected, drawn,
 }: SimplePlayerProps) {
 
   const tip = useTooltip();
-  const { keyDisplay } = usePreferences().view;
+  const keyDisplay = browserKeyDisplay(usePreferences().view);
   return (
     <section
       ref={shell}
@@ -150,10 +153,7 @@ export const SimplePlayer = memo(function SimplePlayer({
             the position bar, which is what the capture draws. */}
         <div
           className={styles.band}
-          onPointerDown={onScrubStart}
-          onPointerMove={onScrubMove}
-          onPointerUp={onScrubEnd}
-          onPointerCancel={onScrubEnd}
+          {...scrubPress}
         >
           <div
             ref={overviewRef}
@@ -168,6 +168,7 @@ export const SimplePlayer = memo(function SimplePlayer({
             {track && drawn ? (
               <WaveformDetail
                 trackId={track.id}
+                loadIntent={loadIntent}
                 progress={0.5}
                 span={1}
                 width={overview.width}
@@ -181,17 +182,16 @@ export const SimplePlayer = memo(function SimplePlayer({
           <div className={styles.scrub} aria-hidden>
             <div ref={scrubFill} className={styles.scrubFill} />
           </div>
-          {/* The cue point, an amber triangle with its apex on the overview's
-              baseline. The full deck keeps the point and does not draw it;
-              this capture does. */}
+          {/* The cue point is a triangle with its apex on the overview's baseline. */}
           {track && total > 0 ? (
             <i
               className={styles.cuePoint}
               data-testid="simple-player-cue-point"
-              style={{ left: `${Math.min(cuePoint / total, 1) * 100}%` }}
+              style={{ left: `${Math.min(cuePoint / total, 1) * 100}%`, backgroundColor: cueColour }}
               aria-hidden
             />
           ) : null}
+          <HoverTarget identity={`${track?.id}:${overview.width}:${total}`} enabled={track !== null && total > 0} />
           <span
             ref={overviewHead}
             className={styles.playhead}

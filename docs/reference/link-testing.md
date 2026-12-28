@@ -62,13 +62,24 @@ Unit tests should be deterministic and fast. The main Link Export suite is `crat
 
 Use complete encoded-message comparisons for protocol layouts. Use semantic assertions for catalog queries and persistent state. A unit test should fail at the smallest responsible component and should not duplicate a socket integration test merely to increase count.
 
+Media-query replies carry full big-endian 32-bit track and playlist counts at
+packet offsets `0xa4` and `0xac`. [OBS static] rekordbox 7.2.19
+`PSvLinkNfsDevPropResInfo::setDeviceProperty` writes those whole words; the
+CDJ-3000X 1.40 `NfsDevpropRet` converter also byte-swaps whole words at the
+corresponding payload offsets. Isolated execution of the desktop encoder's
+instructions preserves 65,535, 65,536 and 171,717. The count fixture checks a
+real disposable 65,536-row index through the advertisement, and menu fixtures
+check full counts and pagination past the boundary. Ordinary captured replies
+remain byte-identical. These are format and fixture results, not proof of a
+particular player's large-library display or browsing capacity.
+
 ### Protocol integration tests
 
 `crates/rbl-link/tests/link.rs` builds a temporary library, starts RBX services on loopback, and drives them with `rbl-fakecdj`. These tests cover socket framing, RemoteDB, portmap, mountd, NFS, and model-specific opcode handling. They do not start AtEmu and must never be reported as hardware-emulation results.
 
 | Operation | XDJ-AZ | XDJ-RX3 | CDJ-3000 |
 | --- | --- | --- | --- |
-| All tracks | `1004` | `1200` content-tracks path | `1004` |
+| All tracks | `1004` | `1200` content-tracks path (one track when it names an id) | `1004` |
 | Key browser | `1014` related-key family | `100b` legacy key family | `1014` related-key family |
 | Keyboard search | `1300` until a device capture establishes otherwise `[ASSUME]` | `1300` | `1500` `[OBS]` |
 | Artwork while loading | `2003` | `2103` content-artwork path | `2003` |
@@ -78,6 +89,34 @@ Use complete encoded-message comparisons for protocol layouts. Use semantic asse
 The CDJ-3000 firmware suite uses an isolated three-track library and drives the stock firmware through its panel controls. Results include screenshots, app logs, emulator health, and test reports. The firmware harness and its artifacts are maintained separately from this public repository.
 
 An AtEmu case must assert a user-visible result, not only that a packet was accepted. Load coverage continues through firmware browsing, path lookup, NFS read, analysis retrieval, playback motion, and RBX receiving the deck's status packets.
+
+## Track-info file types
+
+The first row of the `2102` track-info menu carries `djmdContent.FileType`
+in its ID field (argument 2): MP3 `1`, M4A `4`, FLAC `5`, WAV `11`, and
+AIFF `12`. Unknown type `0` retains the previous MP3 value `1`. The seven-row
+menu, its other fields, and its missing-track response are unchanged.
+Session tests check the complete encoded first row for these values.
+
+The [#801 contributor report](https://github.com/chrisle/rbxport/pull/801)
+describes a rekordbox 7.2.18 Windows capture with `5` for FLAC and successful
+FLAC loading after this change on CDJ-2000NXS2 firmware 1.87. Those physical
+results are contributor-reported; this review used disposable protocol tests.
+Other models, WAV/AIFF playback, and the remaining first-row fields need
+separate device validation. In particular, [#747](https://github.com/chrisle/rbxport/issues/747)
+reports an MP3 emergency loop, whose type value is unchanged by this fix;
+[#677](https://github.com/chrisle/rbxport/issues/677) has no established file
+format or matching reproduction. Neither issue is resolved by these tests.
+
+## Track-specific VBR data
+
+The `2504` analysis request returns `4502` with the track's DAT `PVBR` seek
+table and trailing sample count in little-endian order, as traced in
+rekordbox 7.2.19. The compact section supplies the count with a zero table.
+Missing or malformed analysis retains the existing 1,604-byte zero reply.
+A focused session test asserts the complete response using data from a
+captured XDJ-700 upload and the sample count from a normal rekordbox reply to
+a CDJ-3000. The reported CDJ-2000NXS2 Play request sequence remains unknown.
 
 ## Hardware behavior catalog
 
@@ -101,10 +140,10 @@ An AtEmu case must assert a user-visible result, not only that a packet was acce
 | HW-LOD-02 | All | View the loaded track. | BPM/beat positions and the beat grid are available to deck features. | `2204` returns the fixture beat-grid blob with success status. | Manuals: waveform/beat-grid displays; capture. `[OBS]` |
 | HW-LOD-03 | All | Browse/highlight the analyzed track. | A preview waveform is shown in the track list where the model supports it. | `2004` returns the captured preview waveform with success status. | Manuals: Browse screen preview waveform. `[OBS]` |
 | HW-LOD-04 | All | Load the analyzed track and open the waveform screen. | The enlarged/detail waveform is drawn. | `2904` returns the captured detail waveform with success status. | Manuals: waveform screen. `[OBS]` |
-| HW-LOD-05 | All | Load a track containing memory/hot cues. | Cue and loop markers appear and can be selected by the deck. | `2104` requests the legacy cue list through `4702`; `2b04` requests extended cues. The current server lacks the `2104` route, so this row is an open compatibility check. `2504` is VBR analysis and must be tested separately. | Manuals: cues, loops, and Hot Cues via Link Export; rekordbox 7.2.11 static dispatch. `[OBS]` server contract; player reachability varies by firmware. |
+| HW-LOD-05 | All | Load a track containing memory/hot cues. | Cue and loop markers appear and can be selected by the deck. | `2104` requests the legacy cue list through `4702`; `2b04` requests extended cues. The server answers the legacy request with memory and A–C cues. The load sequence on each player remains a compatibility check. `2504` is VBR analysis and must be tested separately. | Manuals: cues, loops, and Hot Cues via Link Export; rekordbox 7.2.11 static dispatch. `[OBS]` server contract; player reachability varies by firmware. |
 | HW-LOD-06 | All | Let the deck read the loaded track. | Playback can start and proceeds from the actual audio file. | NFS mount, path traversal, chunked reads, and EOF reconstruct bytes identical to the fixture file. | Link Export server capture and manuals' Link Export playback result. `[OBS]` transport; audible playback needs hardware. |
 | HW-POST-01 | All | After loading, return to browse and continue using the RBX source. | The source remains present and the browser does not remain on “Waiting…”. | `3006` receives `4d02` with a 160-byte blob and `2602` renders 13 delivery-info rows. | CDJ-3000 firmware 3.20/capture `[OBS]`; accepted as compatibility behavior for AZ/RX3 `[ASSUME]`. |
-| HW-RX3-01 | XDJ-RX3 | Load or deepen a track list on the RX3. | The same all-track content remains available during the transition. | RX3 profile uses `1200` and gets the same three fixture tracks as `1004`. | RX3 firmware path `dbcl_GetTrack_Content`. `[OBS]` |
+| HW-RX3-01 | XDJ-RX3 | Load or deepen a track list on the RX3; load a track picked from a search. | The same all-track content remains available during the transition; the picked track loads, not the first track by title. | RX3 profile uses `1200` and gets the same three fixture tracks as `1004`. With a track id in argument 2 (`[context, sort, id]`, sent after a `1300` search) `1200` lists only that track, unfiltered; an unknown id lists none `[ASSUME]`. | RX3 firmware path `dbcl_GetTrack_Content`; XDJ-RX3 1.20 search-load capture. `[OBS]` |
 | HW-RX3-02 | XDJ-RX3 | Request artwork during an RX3 load. | Artwork is displayed when present; missing artwork does not block loading. | RX3 profile uses `2103` and receives the required `4002` envelope. | RX3 firmware `dbcl_GetImage2`. `[OBS]` |
 
 ## Current AtEmu automation
@@ -125,8 +164,10 @@ HW-BRW-03 (HISTORY), HW-BRW-06 (KEY category navigation), and exact cue/artwork 
 
 The XDJ-AZ firmware suite exports a generated tone to a disposable FAT32
 image, browses its playlist, loads deck 1, and checks playback and cue audio.
-This establishes emulator/deck-1 coverage; it does not establish physical
-XDJ-AZ or multideck behavior.
+Set `no_host_audio: true` in the XDJ-AZ booth entry so the capture test has
+exclusive use of the audio bridge. A second client can close the capture early
+while the deck continues playing.
+The suite covers deck 1 of the emulated XDJ-AZ.
 
 ## Manual hardware run
 

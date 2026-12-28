@@ -86,7 +86,11 @@ export function usePublishPerformDeck(deck: DeckId, { cues, padMode }: { cues: r
   useEffect(() => () => publishPerformDeckState(deck, { hotCues: NO_HOT_CUES, padMode: null }), [deck]);
 }
 
-/** App.tsx's hook line: BEAT SYNC is the shell's state, one flag per deck. */
+/**
+ * App.tsx's hook line: BEAT SYNC is the shell's state, one flag per deck.
+ * Takes `SyncState.on` (the button's own light), not `isFollowing`: the
+ * master's button stays lit too, though it follows nobody.
+ */
 export function usePublishPerformSync(synced: Readonly<Record<DeckId, boolean>>): void {
   useEffect(() => {
     publishPerformDeckState("a", { synced: synced.a });

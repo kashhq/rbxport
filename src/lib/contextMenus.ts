@@ -43,6 +43,7 @@ export type TreeAction =
   | "exportM3u8"
   | "exportTxt"
   | "createPlaylist"
+  | "importFolderPlaylist"
   | "createSmartPlaylist"
   | "editSmartPlaylist"
   | "createFolder"
@@ -64,7 +65,9 @@ export type DeckAction =
   | "beatToMemoryBars"
   | "beatToMemoryBeats"
   | "waveformClickOn"
-  | "waveformClickOff";
+  | "waveformClickOff"
+  | "activeLoopPlaybackOn"
+  | "activeLoopPlaybackOff";
 
 export interface MenuEntry<A> {
   /** The label, as `german.lang` spells it. */
@@ -90,6 +93,12 @@ export interface MenuEntry<A> {
   importsLoose?: boolean;
   /** In a submenu of choices, the one in force: drawn with a tick. */
   checked?: boolean;
+  /**
+   * Already translated, around text the library owns (a colour's name): the
+   * page's translation leaves it as it is, and it is keyed by its action,
+   * since two such names can be spelled alike.
+   */
+  literal?: boolean;
 }
 
 /** A separator between groups. */
@@ -204,6 +213,15 @@ export const MISSING_TRACK_MENU: readonly MenuRow<TrackAction>[] = [
   { label: "Remove from Collection", action: "removeFromCollection" },
 ];
 
+/** A missing track in a list keeps its list-specific removal too. */
+export function missingTrackMenuFor(source: string): readonly MenuRow<TrackAction>[] {
+  const action = deleteKeyAction(source);
+  if (!action || action === "removeFromCollection") return MISSING_TRACK_MENU;
+  const label = action === "removeFromHistory" ? "Remove from History"
+    : action === "removeFromTagList" ? "Remove from Tag List" : "Remove from Playlist";
+  return [...MISSING_TRACK_MENU.slice(0, 2), { label, action }, ...MISSING_TRACK_MENU.slice(2)];
+}
+
 /**
  * Right-clicking the tree, top to bottom as the capture has it
  * (docs/screenshots context-menu-tree@2x, over a playlist).
@@ -236,9 +254,19 @@ export const MISSING_TRACK_MENU: readonly MenuRow<TrackAction>[] = [
  * thing from one not built yet.
  */
 export function treeMenu(
-  kind: "playlist" | "smartPlaylist" | "folder" | "collection",
+  kind: "playlist" | "smartPlaylist" | "folder" | "collection" | "directory",
   devices: readonly MenuTarget[] = [],
+  hasChildren = true,
 ): readonly MenuRow<TreeAction>[] {
+  if (kind === "directory") return [{ label: "Import as Playlist", action: "importFolderPlaylist" }];
+  // Sort Items, on a folder and on the Playlists heading, only while there
+  // is something under it: rekordbox leaves the row out of an empty one's
+  // menu rather than greying it [OBS static, rekordbox 7.2.19 arm64
+  // `showTreeViewPopupMenu`: the item, id -0x67, is added @0x10011b404 only
+  // when `BrowseTreeViewItem::hasSubItem` @0x10011b3d0 is true, between
+  // Delete Folder (Delete All on the heading) and Add To Shortcut, on both
+  // menus].
+  const sortRows: MenuRow<TreeAction>[] = hasChildren ? [{ label: "Sort Items", action: "sortItems" }, SEPARATOR] : [];
   // `Export Playlist` and `Export Folder` list the connected drives and write
   // to the one chosen; there is no folder picker behind them [OBS rekordbox 7
   // on Windows, Winrig 2026-10-08, issue #142: the submenu held one row,
@@ -249,10 +277,15 @@ export function treeMenu(
     ? { label, action: null, submenu: true, items: devices.map((d) => ({ label: d.name, action: `exportTo:${d.id}` as const })) }
     : { label, action: null, submenu: true };
   if (kind === "collection") {
+    // Export Playlist on the heading writes what is under it, folder by
+    // folder, so it is offered only while something is [OBS static, rekordbox
+    // 7.2.19 `TreeViewer::isActiveCommand` @0x10155c434, 0x5100-0x54ff].
     return [
+      ...(hasChildren ? [exportRow("Export Playlist"), SEPARATOR] : []),
       { label: "Create New Playlist", action: "createPlaylist" },
       { label: "Create New Intelligent Playlist", action: "createSmartPlaylist" },
       { label: "Create New Folder", action: "createFolder" },
+      ...(hasChildren ? [SEPARATOR, { label: "Sort Items", action: "sortItems" as const }] : []),
     ];
   }
   const folder = kind === "folder";
@@ -274,8 +307,7 @@ export function treeMenu(
       { label: "Rename Folder", action: "rename" },
       { label: "Delete Folder", action: "delete" },
       SEPARATOR,
-      { label: "Sort Items", action: "sortItems" },
-      SEPARATOR,
+      ...sortRows,
       { label: "Add To Shortcut", action: "addToShortcut" },
     ];
   }
@@ -438,6 +470,7 @@ export interface DeckMenuState {
   waveformColor: "blue" | "rgb" | "3band";
   beatCount: "position" | "toMemoryBars" | "toMemoryBeats";
   waveformClick: boolean;
+  activeLoopPlayback: boolean;
   /** The deck has a loop set, so there is one to export. */
   hasLoop?: boolean;
   /** The connected sticks Export Track offers. */
@@ -451,9 +484,8 @@ export interface DeckMenuState {
  * here as well; each submenu ticks what is in force. Export Track lists the
  * connected sticks; Export Loop As WAV is live while the deck has a loop,
  * greyed otherwise as rekordbox greys it with nothing to export. Active
- * Loop Playback stays greyed: it writes `djmdCue.ActiveLoop`, whose "on"
- * value has never been seen [UNKNOWN: 0 on every cue in the reference
- * library]. Analyze Track analyses the loaded track and writes the result,
+ * Loop Playback arms a Kind-4 memory loop in the deck; it does not write the
+ * library's `ActiveLoop` column. Analyze Track writes the result,
  * as it does from the track list.
  */
 export function deckMenu(state: DeckMenuState): readonly MenuRow<DeckAction>[] {
@@ -499,7 +531,14 @@ export function deckMenu(state: DeckMenuState): readonly MenuRow<DeckAction>[] {
     SEPARATOR,
     { label: "Export Loop As WAV", action: state.hasLoop ? "exportLoopWav" : null },
     SEPARATOR,
-    { label: "Active Loop Playback", action: null, submenu: true },
+    {
+      label: "Active Loop Playback",
+      action: null,
+      items: [
+        { label: "On", action: "activeLoopPlaybackOn", ...tick(state.activeLoopPlayback) },
+        { label: "Off", action: "activeLoopPlaybackOff", ...tick(!state.activeLoopPlayback) },
+      ],
+    },
     SEPARATOR,
     {
       label: "Click on the waveform for PLAY and CUE",
@@ -533,6 +572,7 @@ const WRITES: ReadonlySet<string> = new Set([
   "autoRelocate",
   "relocate",
   "createPlaylist",
+  "importFolderPlaylist",
   "createFolder",
   "rename",
   "delete",

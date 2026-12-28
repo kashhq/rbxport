@@ -16,8 +16,9 @@
  * between runs, a stored width can come from a wider screen, and a hand-edited
  * value can be anything at all; none of those may produce a broken window.
  */
+import { DEFAULT_PALETTE, sanitisePalette, type PaletteState } from "@/lib/palette";
 import { asLayout, type PlayerLayout } from "./layout";
-import { DETAIL_BARS, ZOOM_STEPS } from "./player";
+import { DETAIL_BARS, JUMP_SIZE_ID, JUMP_SIZES, ZOOM_STEPS } from "./player";
 import type { RowDto, SortColumn, TreeNode } from "@/ipc/types";
 import { DEFAULT_SORT, type SortState } from "./viewSpec";
 
@@ -41,8 +42,17 @@ export interface Session {
   /** Folder open/closed choices that override the library's defaults. */
   treeExpansion: TreeExpansion;
   sort: SortState;
+  /** Only the sub-browser Summary sort is restored; its ordinary sorts remain local. */
+  subSummarySort?: SortState | null;
   infoOpen: boolean;
+  /** The My Tag window, which shares the information window's place. */
+  myTagOpen: boolean;
   subOpen: boolean;
+  /** The Playlist Palette: whether it shows, its bank, and what each bank's slots hold. */
+  paletteOpen: boolean;
+  palette: PaletteState;
+  /** Where the sub-browser sits: beside the main browser, or below it (rekordbox's Horizontal Sub Browser). */
+  subLayout: SubLayout;
   /** Whether the track filter bar was showing. Its picks are not kept: a
    * library that opens already narrowed reads as a broken one. */
   filterOpen: boolean;
@@ -64,10 +74,23 @@ export interface Session {
   /** The sub-browser's width, and its own tree's, both before clamping. */
   subWidth: number;
   subTreeWidth: number;
+  /** The sub-browser's height when it sits below the main browser, before clamping. */
+  subHeight: number;
+  /** The Information panel's dragged width; null until it has been dragged. */
+  infoWidth: number | null;
   /** Which deck the browser's Traffic Light reads: the MASTER menu above the list. */
   trafficLight: TrafficLightSource;
+  /**
+   * The browser's artwork display pattern: the two buttons beside the MASTER
+   * menu. rekordbox keeps it in its browse settings as `ArtworkStatus-TrackList`
+   * (`<STATUS mode="0|1">`, 0 the upper part and the default), saved on every
+   * click, so it survives a restart there as it does here.
+   */
+  artworkMode: ArtworkMode;
   /** Bars visible across each deck's detail waveform. */
   waveformZoom: { a: number; b: number };
+  /** The beat-jump size each deck's menu had picked, by its id in JUMP_SIZES. */
+  jumpSize: { a: string; b: string };
   /** Whether DUAL CONTROL, which links both decks' zoom and beat jump, was on. */
   dualControl: boolean;
 }
@@ -90,10 +113,21 @@ export type TrafficLightSource = "master" | "a" | "b";
 
 const TRAFFIC_LIGHT_SOURCES: readonly TrafficLightSource[] = ["master", "a", "b"];
 
+/**
+ * rekordbox's `ArtworkStatus::ArtworkMode`: "partial" (mode 0) shows the upper
+ * part of each row's artwork, "full" (mode 1) the whole of it, in rows twice
+ * as tall with the Artwork column as wide as a row is tall.
+ */
+export type ArtworkMode = "partial" | "full";
+
+/** `side` is the original arrangement; `below` is the Horizontal Sub-Browser. */
+export type SubLayout = "side" | "below";
+
 export const DEFAULT_TREE_WIDTH = 305;
 /** Measured from the 2026-09-09 capture: --s-sub-browse-w and --s-sub-tree-w. */
 export const DEFAULT_SUB_WIDTH = 878;
 export const DEFAULT_SUB_TREE_WIDTH = 298;
+export const DEFAULT_SUB_HEIGHT = 320;
 
 export const DEFAULT_SESSION: Session = {
   treeWidth: DEFAULT_TREE_WIDTH,
@@ -101,7 +135,11 @@ export const DEFAULT_SESSION: Session = {
   treeExpansion: { collapsed: [], expanded: [] },
   sort: DEFAULT_SORT,
   infoOpen: false,
+  myTagOpen: false,
   subOpen: false,
+  paletteOpen: false,
+  palette: DEFAULT_PALETTE,
+  subLayout: "side",
   filterOpen: false,
   tree: [],
   rows: [],
@@ -109,8 +147,12 @@ export const DEFAULT_SESSION: Session = {
   layout: "one",
   subWidth: DEFAULT_SUB_WIDTH,
   subTreeWidth: DEFAULT_SUB_TREE_WIDTH,
+  subHeight: DEFAULT_SUB_HEIGHT,
+  infoWidth: null,
   trafficLight: "master",
+  artworkMode: "partial",
   waveformZoom: { a: DETAIL_BARS, b: DETAIL_BARS },
+  jumpSize: { a: JUMP_SIZE_ID, b: JUMP_SIZE_ID },
   dualControl: false,
 };
 
@@ -128,11 +170,13 @@ const SORT_COLUMNS: readonly string[] = Object.keys(SORTABLE);
 
 function sortOrDefault(value: unknown): SortState {
   if (typeof value !== "object" || value === null) return DEFAULT_SORT;
-  const raw = value as { column?: unknown; descending?: unknown };
+  const raw = value as { column?: unknown; descending?: unknown; summary?: unknown };
   if (typeof raw.column !== "string" || !SORT_COLUMNS.includes(raw.column)) {
     return DEFAULT_SORT;
   }
-  return { column: raw.column as SortColumn, descending: raw.descending === true };
+  return { column: raw.column as SortColumn, descending: raw.descending === true,
+    ...(raw.summary === true && ["title", "artist", "bpm", "key"].includes(raw.column) ? { summary: true as const } : {}),
+  };
 }
 
 /** A stored pane width, or the default when it is not a usable number. */
@@ -148,6 +192,13 @@ function zoomOrDefault(value: unknown): number {
   return typeof value === "number" && ZOOM_STEPS.includes(value as (typeof ZOOM_STEPS)[number])
     ? value
     : DETAIL_BARS;
+}
+
+/** A jump size is one the menu offers; a renamed or hand-edited id is the default. */
+function jumpSizeOrDefault(value: unknown): string {
+  return typeof value === "string" && JUMP_SIZES.some((size) => size.id === value)
+    ? value
+    : JUMP_SIZE_ID;
 }
 
 /** Keeps only entries that are objects carrying a string id. */
@@ -182,16 +233,23 @@ function treeExpansionOrDefault(value: unknown): TreeExpansion {
 export function sanitiseSession(value: unknown): Session {
   if (typeof value !== "object" || value === null) return DEFAULT_SESSION;
   const raw = value as Partial<Record<keyof Session, unknown>>;
+  const subSummarySort = sortOrDefault(raw.subSummarySort);
   return {
     treeWidth: widthOrDefault(raw.treeWidth, DEFAULT_TREE_WIDTH),
     selectedNodeId: typeof raw.selectedNodeId === "string" ? raw.selectedNodeId : null,
     treeExpansion: treeExpansionOrDefault(raw.treeExpansion),
     sort: sortOrDefault(raw.sort),
+    ...(raw.subSummarySort !== undefined ? { subSummarySort: subSummarySort.summary ? subSummarySort : null } : {}),
     infoOpen: raw.infoOpen === true,
+    // One of the two at most: they share a place.
+    myTagOpen: raw.myTagOpen === true && raw.infoOpen !== true,
     subOpen: raw.subOpen === true,
+    paletteOpen: raw.paletteOpen === true,
+    palette: sanitisePalette(raw.palette),
+    subLayout: raw.subLayout === "below" ? "below" : "side",
     filterOpen: raw.filterOpen === true,
     tree: records<TreeNode>(raw.tree, SEEDED_NODES),
-    rows: records<RowDto>(raw.rows, SEEDED_ROWS),
+    rows: records<RowDto>(raw.rows, SEEDED_ROWS).map(({ dateLabels: _oldLocale, ...row }) => row),
     count:
       typeof raw.count === "number" && Number.isFinite(raw.count) && raw.count >= 0
         ? Math.round(raw.count)
@@ -199,9 +257,12 @@ export function sanitiseSession(value: unknown): Session {
     layout: asLayout(raw.layout),
     subWidth: widthOrDefault(raw.subWidth, DEFAULT_SUB_WIDTH),
     subTreeWidth: widthOrDefault(raw.subTreeWidth, DEFAULT_SUB_TREE_WIDTH),
+    subHeight: widthOrDefault(raw.subHeight, DEFAULT_SUB_HEIGHT),
+    infoWidth: raw.infoWidth === null ? null : widthOrDefault(raw.infoWidth, 0) || null,
     trafficLight: TRAFFIC_LIGHT_SOURCES.includes(raw.trafficLight as TrafficLightSource)
       ? (raw.trafficLight as TrafficLightSource)
       : "master",
+    artworkMode: raw.artworkMode === "full" ? "full" : "partial",
     waveformZoom:
       typeof raw.waveformZoom === "object" && raw.waveformZoom !== null
         ? {
@@ -209,6 +270,13 @@ export function sanitiseSession(value: unknown): Session {
             b: zoomOrDefault((raw.waveformZoom as { b?: unknown }).b),
           }
         : { a: DETAIL_BARS, b: DETAIL_BARS },
+    jumpSize:
+      typeof raw.jumpSize === "object" && raw.jumpSize !== null
+        ? {
+            a: jumpSizeOrDefault((raw.jumpSize as { a?: unknown }).a),
+            b: jumpSizeOrDefault((raw.jumpSize as { b?: unknown }).b),
+          }
+        : { a: JUMP_SIZE_ID, b: JUMP_SIZE_ID },
     dualControl: raw.dualControl === true,
   };
 }

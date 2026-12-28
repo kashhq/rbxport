@@ -22,8 +22,15 @@ pub struct RowDto {
     pub duration_sec: u32,
     pub rating: u8,
     pub analysed: u8,
+    /// Analysis Lock (`djmdContent.Analysed` bit 0x80): rekordbox's lock icon
+    /// in the status column. Left out when false, which is nearly every row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub analysis_locked: bool,
     pub date_added: String,
     pub release_date: String,
+    /// Native OS short-date labels for requested columns; raw dates stay intact.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub date_labels: std::collections::BTreeMap<String, String>,
     /// The track's hot cues, for the badges on the row's preview waveform.
     ///
     /// A tuple per cue rather than an object: `["A",46,"#3CEB50",false]` is
@@ -33,6 +40,11 @@ pub struct RowDto {
     pub hot_cues: Vec<RowCueDto>,
     /// Saved memory-cue positions in milliseconds, including memory-loop starts.
     pub memory_cues: Vec<u32>,
+    /// Each memory cue's own colour, in `memory_cues` order: `djmdCue.Color`
+    /// 0 to 7, or 255 for none. Left out when none has a colour, which is
+    /// nearly every row, so a page costs nothing it did not before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub memory_cue_colours: Vec<u8>,
     /// Deterministic tint, drawn when a track has no artwork — a little under
     /// half the reference library.
     pub artwork_hue: u16,
@@ -46,6 +58,17 @@ pub struct RowDto {
     pub missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Present only for rows from a selected Devices database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_source: Option<DeviceTrackSourceDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTrackSourceDto {
+    pub path: String,
+    pub format: String,
+    pub track_id: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +84,13 @@ pub struct TreeNodeDto {
     pub child_count: Option<u32>,
 }
 
+/// Playlist rows and the opaque session of their loaded master.
+#[derive(Debug, Serialize)]
+pub struct PlaylistTreeSnapshotDto {
+    pub nodes: Vec<TreeNodeDto>,
+    pub context: Option<String>,
+}
+
 /// Library edit history after a reversible edit, undo, or redo.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +100,18 @@ pub struct EditHistoryDto {
     pub can_redo: bool,
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
+    /// What an edit made with "Write metadata edits to the audio file's
+    /// tags" on did with the files (#1238); absent for every other result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_write: Option<crate::tag_write::TagWriteReport>,
+}
+
+/// Exact row identity from an ordinary playlist creation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedPlaylistDto {
+    pub id: String,
+    pub generation: u32,
 }
 
 /// One output the audio could go to.
@@ -233,6 +275,8 @@ pub struct MissingTrackDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingTracksDto {
+    /// Identifies this scan and its library, including pages not yet displayed.
+    pub snapshot: String,
     /// Every missing track, not just the ones in this page.
     pub total: u32,
     pub tracks: Vec<MissingTrackDto>,
@@ -396,6 +440,7 @@ pub struct ImportedTrackDto {
 /// A volume an export could be written to.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools, reason = "independent device capabilities and status flags cross IPC")]
 pub struct DeviceDto {
     pub name: String,
     /// Where it is mounted; this is what an export is written to.
@@ -408,6 +453,14 @@ pub struct DeviceDto {
     pub volume_id: String,
     /// What is already on it, absent when it holds no export.
     pub export: Option<DeviceExportDto>,
+    /// An export is writing to it, so what it holds could not be read.
+    pub busy: bool,
+    /// The operating system refuses this app the drive's contents (on macOS,
+    /// the Removable Volumes permission), so it only looks empty (#803).
+    pub access_denied: bool,
+    /// Reading the drive failed for a reason other than a refusal, so whether
+    /// it holds an export is unknown rather than "none".
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -503,7 +556,16 @@ pub struct SyncDeviceReportDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingExportFileDto {
+    pub id: String,
     pub title: String,
+    pub path: String,
+    pub playlists: Vec<MissingExportPlaylistDto>,
+}
+
+/// A containing playlist in this export selection, with its folder breadcrumb.
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingExportPlaylistDto {
+    pub id: String,
     pub path: String,
 }
 
@@ -528,6 +590,8 @@ pub struct DeviceSyncStateDto {
     /// when it holds no export.
     pub on_device: Vec<String>,
     pub libraries: Vec<DeviceLibraryTreeDto>,
+    pub catalog_state: rbl_export::catalogs::CatalogState,
+    pub catalog_differences: Vec<rbl_export::catalogs::CatalogDifference>,
     /// The stick's sync record asks to be synced again when it is plugged
     /// in, and the record is this library's.
     pub automatic: bool,
@@ -643,8 +707,9 @@ pub struct BpmFilterDto {
 
 /// One entry per column of the track filter bar; `None` is an unticked column.
 ///
-/// Keys and colours travel as names — what the bar shows — and are resolved
-/// to ids against the library on the way in.
+/// Keys travel as names — what the bar shows — and are resolved to ids
+/// against the library on the way in. Colours travel as `ColorID`s, 1 to 8,
+/// since the library can rename them.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackFilterDto {
@@ -655,7 +720,22 @@ pub struct TrackFilterDto {
     #[serde(default)]
     pub ratings: Option<Vec<u8>>,
     #[serde(default)]
-    pub colors: Option<Vec<String>>,
+    pub colors: Option<Vec<u8>>,
+    /// One entry per ticked My Tag column with tags picked.
+    #[serde(default)]
+    pub tags: Vec<TagPickDto>,
+}
+
+/// A My Tag column's picks: the category by its position in the list the bar
+/// was drawn from, the tags by name, and the column's AND / OR switch.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagPickDto {
+    pub category: usize,
+    #[serde(default)]
+    pub any: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// A value the filter bar can offer, and how many tracks of the list carry it.
