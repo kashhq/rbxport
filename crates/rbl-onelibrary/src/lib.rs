@@ -8,6 +8,7 @@
 
 pub mod build;
 pub mod content;
+pub mod cues; // FLX: cue edits on a stick
 pub mod key;
 pub mod playlists;
 pub mod settings;

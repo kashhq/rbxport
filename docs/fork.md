@@ -27,6 +27,7 @@ need no marker; their paths are listed below.
 | `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
 | `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
 | `crates/rbl-deck/src/mixer/filter.rs` | The FILTER knob's low-pass and high-pass. |
+| `crates/rbl-anlz/src/cue_edit.rs`, `crates/rbl-onelibrary/src/cues.rs`, `crates/rbl-export/src/device_library/cue_write.rs`, `src-tauri/src/grid/stick_cues.rs` | Cue edits on a USB track, from the bytes up to the command (`docs/perform/stick-cues.md`). |
 | `src-tauri/src/fork.rs` | What the fork turns off in upstream's app: the update check. |
 | `docs/perform/` | Design notes and the controller references. |
 | `scripts/fork/` | `upstream.mjs`: `status` before a sync, `check` on every test run. |
@@ -37,7 +38,7 @@ need no marker; their paths are listed below.
 Each one is a conflict point at the next sync, so each must be small and
 marked. Add to this list in the same change as the edit.
 
-- `src-tauri/src/lib.rs` (4): `mod perform;` and `mod fork;` after
+- `src-tauri/src/lib.rs` (5, one of them under cue edits below): `mod perform;` and `mod fork;` after
   `mod network_labels;`;
   `crate::perform::start(app.handle())` in `setup` after
   `spawn_library_load` (it manages `Arc<Perform>` itself and starts the
@@ -88,8 +89,26 @@ marked. Add to this list in the same change as the edit.
   right after `useTrackCues`; `usePublishPerformLoop(deck, …)` right after the
   `loopIn` state (it needs that and `playback.loop`); in `deckCommands`, `cueRelease` (calls
   `dropCue`, what the cue key's keyup calls) after `cue`.
+- Cue edits on a USB track (`docs/perform/stick-cues.md`):
+  - one module line each: `crates/rbl-anlz/src/lib.rs` (`cue_edit`),
+    `crates/rbl-onelibrary/src/lib.rs` (`cues`),
+    `crates/rbl-export/src/device_library.rs` (`cue_write`) and
+    `src-tauri/src/grid.rs` (`stick_cues`). The last two are child modules so
+    they can use the grid write's private helpers. `write_cues` repeats
+    `write_grid`'s checks: a sync that changes those must change it too.
+  - `src-tauri/src/lib.rs`: `stick_cue_edit` in `generate_handler!`.
+  - `src/views/player/useCueWriter.ts`: `cueWriteReason` and `useCueWriter`
+    take the track's `deviceSource`; with one, edits go to `stickCueEdits`
+    and queue instead of being dropped.
+  - `src/views/player/useHotCues.ts`, `src/views/player/useMemoryCues.ts`: a
+    `deviceSource` field passed to both. `src/views/player/Player.tsx`: three
+    lines that supply it.
+  - `src/views/player/useTrackCues.ts`: `identifyStickCues` around the fetch.
 - `scripts/check-bundle-size.ts` (1): 5 KB added to upstream's total-bundle
   limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
+- `e2e/cue-control-routing.spec.ts`: upstream expects a USB track's cues to be
+  read-only. Ours are editable, so two tests expect the pads and menus enabled;
+  the check that nothing is written to the collection stays.
 - `crates/README.md`: a `## Performance (fork)` table listing
   `rbl-controller`, marked `FLX:` on its heading.
 - The cue (headphone) bus, a second stereo pair on output lanes 3–4, opt-in

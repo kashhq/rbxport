@@ -10,12 +10,15 @@
 import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 
 import { getBackend } from "@/ipc/client";
+import type { DeviceTrackSource } from "@/ipc/types"; // FLX: cue edits on a stick
+import { stickCueEdits } from "@/perform/stickCues"; // FLX: cue edits on a stick
 
 /** What the interface says when the library cannot be written to. */
 export const READ_ONLY_REASON = "The library is read-only. Check Library Protection in Preferences, and quit rekordbox to edit.";
 
 /** Cue commands address collection rows, never device or loose file IDs. */
-export function cueWriteReason(trackId: string | null, readOnly: boolean): string | undefined {
+export function cueWriteReason(trackId: string | null, readOnly: boolean, source?: DeviceTrackSource): string | undefined { // FLX: `source`
+  if (source && trackId !== null) return undefined; // FLX: a stick track's cues are on the stick, whatever the library allows
   if (trackId?.startsWith("file:")) return "That track is not in the library.";
   return trackId === null || readOnly ? READ_ONLY_REASON : undefined;
 }
@@ -43,6 +46,7 @@ function describe(error: unknown): string {
 export function useCueWriter(
   onError: ((message: string | null) => void) | undefined,
   owner: string | null,
+  source?: DeviceTrackSource, // FLX: the stick the owner was loaded from
 ): (action: (edits: CueEdits) => Promise<unknown>) => void {
   const inFlight = useRef(new Set<string | null>());
   const scope = useMemo(() => ({ owner }), [owner]);
@@ -55,12 +59,12 @@ export function useCueWriter(
   }, [scope]);
   return useCallback(
     (action: (edits: CueEdits) => Promise<unknown>) => {
-      if (current.current !== scope || inFlight.current.has(owner)) return;
+      if (current.current !== scope || (inFlight.current.has(owner) && !source)) return; // FLX: `source`, whose edits queue
       inFlight.current.add(owner);
       void (async () => {
         try {
           const backend = await getBackend();
-          await action(backend.edits);
+          await action(source && owner !== null ? stickCueEdits(backend.edits, owner, source) : backend.edits); // FLX: a stick's own edits
           if (current.current === scope) onError?.(null);
         } catch (error) {
           if (current.current === scope) onError?.(describe(error));
@@ -69,6 +73,6 @@ export function useCueWriter(
         }
       })();
     },
-    [onError, owner, scope],
+    [onError, owner, scope, source], // FLX: `source`
   );
 }

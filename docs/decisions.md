@@ -206,3 +206,29 @@ Decision: a future Serato export tags the stick's copies, as a step of the
 export (like CDJ conversion), not a pass after it, which the next sync would
 undo. Serato export waits for a test stick opened in real Serato.
 Consequence: Serato does not see those cues on the computer's own files.
+
+## 2026-12-28 — Cue edits on a stick change bytes, not decoded lists
+
+Why: a stick has a cue in up to three lists and a database row, written by
+rekordbox or a player, with fields nobody here has decoded.
+Decision: `rbl_anlz::cue_edit` keeps every entry it was not asked to change
+byte for byte and encodes only the new one; a track with no OneLibrary rows is
+left without; the write reuses the grid edit's lease, backup and journal.
+Consequence: no undo (the backups are the way back), and `write_cues` repeats
+`write_grid`'s checks because upstream's function cannot be split in place.
+A sync that changes `write_grid`'s checks must change `cue_write.rs` too.
+
+## 2026-12-28 — The fork may raise its bundle allowance
+
+Why: the limit guards upstream's start-up time, and performance features are
+ours to pay for. The owner said to raise it when a feature needs it.
+Decision: raise the `FLX:` line in `scripts/check-bundle-size.ts`, never
+`perf-budgets.json`, and update `docs/fork.md` in the same change.
+Consequence: the 150 KB initial-chunk gate stays; new UI is still lazy-loaded.
+
+## 2026-12-28 — Order for Serato, and what is known so far
+
+Why: the research was done in a conversation and would be lost.
+Decision: browse, play and import a Serato USB first; export after a small
+stick has been tried in real Serato. Findings are in `docs/perform/serato.md`.
+Consequence: the Serato version the owner uses is needed before export.

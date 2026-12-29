@@ -32,16 +32,17 @@ async function loadDevice(page: Page) {
   await trackRows(page).first().locator('[role="gridcell"][data-col="title"]').dblclick();
 }
 
-test("device cue writes stay disabled while device grid editing remains available", async ({ page }) => {
+test("device cues can be edited, as the device grid can", async ({ page }) => { // FLX: stick cues are editable here
   await loadDevice(page);
-  await assertCueWritesBlocked(page);
+  await expect(pad(page, "E")).toBeEnabled(); // FLX:
+  await expect(player(page).getByRole("button", { name: "Set memory cue", exact: true })).toBeEnabled(); // FLX:
   await player(page).getByRole("tab", { name: "GRID", exact: true }).click();
   await expect(player(page).getByRole("button", { name: "Double the tempo", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "Layout", exact: true }).click();
   await page.getByRole("menuitemradio", { name: "2 PLAYER", exact: true }).click();
   const dual = page.getByTestId("player-controls").first().getByRole("button", { name: "Set memory cue", exact: true });
-  await expect(dual).toBeDisabled();
-  await expect(dual).toHaveAttribute("title", "That track is not in the library.");
+  await expect(dual).toBeEnabled(); // FLX:
+  await expect(dual).not.toHaveAttribute("title", "That track is not in the library."); // FLX:
 });
 
 test("an unregistered Explorer file cannot write collection cues", async ({ page }) => {
@@ -58,7 +59,7 @@ test("an unregistered Explorer file cannot write collection cues", async ({ page
 });
 
 
-test("saved file cues still play but never open collection-edit menus", async ({ page }) => {
+test("saved device cues play, open their menus, and never write to the collection", async ({ page }) => { // FLX:
   await loadDevice(page);
   // The default mock has no device cues. Supply a read-only cue fixture
   // after the player is loaded and force its normal focus refresh.
@@ -89,19 +90,22 @@ test("saved file cues still play but never open collection-edit menus", async ({
   expect((await evidence()).reads.some(id => id.startsWith("file:"))).toBe(true);
   await expect(pad(page, "A")).toBeEnabled();
   await pad(page, "A").click({ button: "right" });
-  await expect(page.getByRole("menu", { name: "Hot cue color" })).toHaveCount(0);
+  await expect(page.getByRole("menu", { name: "Hot cue color" })).toHaveCount(1); // FLX: edits the stick
+  await page.keyboard.press("Escape"); // FLX:
   const side = page.getByRole("complementary", { name: "Cue list" });
   await side.getByRole("tab", { name: "HOT CUE", exact: true }).click();
   const hot = side.getByRole("button", { name: "Hot cue A", exact: true });
   await hot.click({ button: "right" });
-  await expect(page.getByRole("menu", { name: "Hot cue color" })).toHaveCount(0);
+  await expect(page.getByRole("menu", { name: "Hot cue color" })).toHaveCount(1); // FLX: edits the stick
+  await page.keyboard.press("Escape"); // FLX:
   await hot.click();
   await expect(player(page).getByRole("button", { name: "Pause", exact: true })).toBeEnabled();
   await player(page).getByRole("button", { name: "Pause", exact: true }).click();
   await side.getByRole("tab", { name: "MEMORY", exact: true }).click();
   const memory = side.locator('[role="button"]').filter({ hasText: "00:02:000" });
   await memory.click({ button: "right" });
-  await expect(page.getByRole("menu", { name: "Memory cue color" })).toHaveCount(0);
+  await expect(page.getByRole("menu", { name: "Memory cue color" })).toHaveCount(1); // FLX: edits the stick
+  await page.keyboard.press("Escape"); // FLX:
   await memory.click();
   await expect(player(page).locator('[class*="elapsed"]')).toContainText("00:02");
   await page.keyboard.press("3");
