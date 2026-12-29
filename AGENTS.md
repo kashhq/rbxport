@@ -30,7 +30,8 @@ Ours, additive on top:
 - `src-tauri/src/perform/`: owns the `midir` connection and the MIDI thread.
   Two paths out of it:
   - **fast path**: events that are engine calls already (jog, tempo
-    fader, channel fader, EQ, trim, crossfader, PFL, key shift) go straight to the
+    fader and its range, channel fader, EQ, trim, FILTER, crossfader, headphone
+    mix, PFL, key shift) go straight to the
     `rbl-deck` `Engine`, never through the UI. Jog and faders must not wait
     on a webview round trip.
   - **slow path**: everything the frontend owns (hot cues, loops, beat jump,
@@ -38,10 +39,14 @@ Ours, additive on top:
     bridge runs the matching `runCommand`.
 - `src/perform/`: the bridge. It listens to `perform:event`, calls
   `runCommand` with the deck scope, and pushes the LED-relevant state
-  (hot cue slots, sync, CUE, pad mode) back through the
-  `perform_leds` command.
+  (hot cue slots, sync, CUE, pad mode, a waiting LOOP IN) back through the
+  `perform_leds` command. CALL and RELOOP pick their command by the deck's
+  loop, which `Player.tsx` publishes to `src/perform/deckState.ts`.
 - Cue bus: `rbl-deck` renders a second stereo pair (the headphone mix) into
   output lanes 3–4 when the device has them. Marked `FLX:` edits.
+
+- FILTER: ours, `crates/rbl-deck/src/mixer/filter.rs`, hooked into upstream's
+  `Channel::process` after the EQ and before the headphone tap.
 
 ## Conventions
 

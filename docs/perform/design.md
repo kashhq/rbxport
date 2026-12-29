@@ -23,10 +23,10 @@ host emits `perform:event` and the bridge runs the upstream command.
 
 | Control (FLX4) | Path | Target |
 | --- | --- | --- |
-| PLAY/PAUSE | fast | `Engine::play` / `pause` (the UI's `playPause` is quantize-aware; see below) |
+| PLAY/PAUSE | slow | `playPause`, which is quantize-aware; see below |
 | Platter touch + rotate | fast | `scrub_begin` / `scrub_to_ms` (accumulated) / `scrub_end`: the audible drag is already a scratch primitive |
 | Side ring / untouched platter | fast | pitch bend: `set_tempo(base × (1 + k·delta))`, decays to `base` 80 ms after the last tick |
-| SHIFT + platter | fast | fast search: `seek_ms` by delta × 150 ms |
+| SHIFT + platter | fast | fast search: `move_ms` by delta × 150 ms |
 | TEMPO slider | fast | `set_tempo(ratio)` over the deck's range (`TempoRange`: ±6, ±10, ±16 %, WIDE), stepped by SHIFT + BEAT SYNC. Soft takeover: on connect, after every engine rebuild and on a range change the slider is inactive; it becomes active when its ratio lands within 0.001 of the deck's engine tempo or crosses it between two consecutive slider values. Never replayed onto a rebuilt engine |
 | TRIM, EQ ×3, channel fader | fast | `MixerSettings` channel: `set_trim`, `set_band`, fader |
 | Crossfader | fast | `MixerSettings::set_crossfade` |
@@ -41,9 +41,9 @@ host emits `perform:event` and the bridge runs the upstream command.
 | Beat loop pads | slow | `beatLoop1`…`beatLoop32` on pads 3–8 (upstream's `BEAT_LOOP_BEATS`); the ¼ and ½ pads have no upstream command |
 | Beat jump pads | slow | upstream's fixed jumps (`FIXED_JUMPS`) |
 | Key shift pads | fast | `set_key_shift(semitones)` |
-| BROWSE rotate / press, LOAD 1/2 | slow | `moveDown`/`moveUp` (scope `main`), `loadPlayer1` (scope `a`), `loadPlayer2` (ours, scope `b`); the press has no upstream command |
-| Beat FX | — | not in milestone 1 |
-| Sampler, Pad FX, Keyboard, Smart CFX/Fader | — | not in milestone 1 |
+| BROWSE rotate / press, LOAD 1/2 | slow | `moveDown`/`moveUp` (scope `main`), `loadPlayer1` (scope `a`), `loadPlayer2` (scope `b`); the press has no upstream command |
+| Beat FX | — | not built; waits until the owner has played on the hardware |
+| Sampler, Pad FX, Keyboard, Smart CFX/Fader | — | not built |
 
 **Play/pause and quantize.** Upstream's `playPause` command waits for the
 beat when the deck's Q is on. The host's fast-path play is unquantized. To
@@ -61,8 +61,9 @@ is slow.
   playing, loaded, loop, tempo, key shift, meters. Enough for play/loop/VU
   LEDs and the jog animation.
 - From the UI (`perform_leds` command, called by the bridge when its state
-  changes): hot cue slots set, sync on, master tempo on, pad mode, PFL. The
-  bridge debounces to one call per change, never per tick.
+  changes): hot cue slots set, sync on, CUE, pad mode, a LOOP IN waiting for
+  its OUT. One call per change, never per tick. PFL and the tempo range are
+  the host's own.
 
 ## Hot-plug and lifecycle
 
@@ -75,8 +76,8 @@ RX3 lease pattern in `src-tauri/src/rx3_link.rs`.
 
 ## Not changing
 
-- `Player.tsx`, `useHotCues`, `deckQuantize.ts`, `sync.ts`: untouched. If the
-  controller needs an action they lack, it is added as a new command
-  registered from `src/perform/`.
-- The tick thread and `deck:tick` event: the bridge reads deck state from
-  the same `usePlayback` store the view uses.
+- `useHotCues`, `deckQuantize.ts`, `sync.ts`: untouched. `Player.tsx` has only
+  the hook lines `docs/fork.md` lists: they publish its state to
+  `src/perform/deckState.ts` and register `cueRelease`.
+- The tick thread and `deck:tick` event: the bridge listens to the same event
+  the view does.
