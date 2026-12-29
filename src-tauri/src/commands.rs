@@ -37,6 +37,8 @@ const MAX_BEATS: usize = 65_536;
 /// Phrases returned for one track. The longest song structure in the reference
 /// library has 457 [OBS] — a two-hour DJ mix — and every ordinary track is
 /// under fifty, so this bounds the response without truncating a real one.
+#[path = "device_library/serato_export.rs"] pub(crate) mod serato_export; // FLX: Export Playlist for Serato
+
 const MAX_PHRASES: usize = 512;
 
 /// Runs `f` on a blocking thread and converts a panic there into an `AppError`.

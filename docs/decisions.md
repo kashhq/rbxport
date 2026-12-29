@@ -254,3 +254,14 @@ The retry receipt goes by the audio digest, which covers the tags; our files may
 differ in the next version, and Serato's numbering moves. An analysis of a track
 with a receipt finishes the import first, or our grid would end its claim.
 Consequence: waveforms are written too; a later analysis would replace the grid.
+
+## 2026-12-28 — A Serato export makes its own copies, beside the rekordbox ones
+
+Why: `rbl-export` rests on "the copy equals the source"; tagging inside it would
+risk the rekordbox side and every upstream sync.
+Decision: replaces "as a step of the export" above. `serato_export.rs` writes
+tagged copies to `Serato Music/`, keeps Serato's records as they are, never
+deletes, and never replaces a copy changed on the stick since. Built before a
+stick was tried in real Serato, because the owner asked for it next.
+Consequence: a stick for both apps holds the music twice. Try one in Serato
+before relying on it at a gig.

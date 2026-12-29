@@ -1,10 +1,13 @@
-# Serato formats, as `rbl-serato` reads them
+# Serato formats, as `rbl-serato` reads and writes them
 
-Browsing and importing only read the stick. Nothing here writes to it; tags are
-written only to USB copies made by an export, never to the collection's files.
+Browsing and importing only read the stick. Only an export writes to it, and
+tags go only on the USB copies it makes, never on the collection's files.
 
 Sources: [DOC] Holzhaus/serato-tags, triseratops and the Mixxx wiki and source;
-[OBS] a Serato DJ Pro 4.0.7 library and 524 MP3 files it tagged, on macOS.
+[OBS] a Serato DJ Pro 4.0.7 library on macOS and 524 MP3 files with Serato tags.
+Serato itself wrote 496 of their grids (GEOB encoding 0). The other 28, and all
+35 files with cues, were converted by another tool (encoding 3, ID3 2.4,
+rekordbox's pad colours), so no cue written by Serato has been seen.
 No Serato stick has been read yet: [UNKNOWN] whether 4.x keeps the older files
 below up to date on an external drive.
 
@@ -50,6 +53,46 @@ does with a rekordbox playlist; the error names the file.
 A track already imported is matched and left alone, as with a rekordbox stick.
 A song the collection has at another path is copied again: Serato's files do
 not say which collection track it is.
+
+## Export
+
+Export Playlist lists each stick a second time as "NAME (Serato)". It writes:
+
+- `Serato Music/<artist>/<album>/`: copies of the tracks, tagged with hot cues
+  A to H, hot loops as saved loops, and the grid. They are apart from the
+  rekordbox export's copies, so a stick for both holds the music twice. Memory
+  cues and hot cues I to P have no place in Serato and stay behind. With no hot
+  cue or no grid to write, the file's own Serato tag of that kind stays.
+- `_Serato_/database V2` and one crate a playlist or folder. Records already
+  there are kept byte for byte, and
+  the database as first found is kept as `database V2.before-rbxport`. A
+  database that cannot be read stops the export before anything is written.
+- `Serato Music/.rbxport.json`: what was written, so the next export copies only
+  what changed.
+
+A crate changed in Serato keeps its order, additions and removals: tracks new to
+the playlist go at its end. A crate of the same name that we did not write is
+left alone and ours gets a number. A track whose source is missing keeps its
+last copy and its place. The record is saved before each copy, so a stop never
+makes our own copy look edited.
+
+Nothing is deleted: a track taken off the playlist leaves the crate, not the
+stick, and a renamed playlist gets a new crate beside the old one. A copy whose
+tags changed on the stick since is kept, and so gets no later cue edits from the
+collection. Serato and rekordbox must be closed.
+
+[UNKNOWN] No exported stick has been opened in Serato, and it is not known
+whether 4.x reads these older files from a USB. Evidence for the layouts:
+
+- Crates: `new_crate` reproduced two of 4.0.7's own crate files exactly, by the
+  MD5 in its `root.sqlite` (337 and 8519 bytes) [OBS].
+- `database V2`: fields as read from 4.0.7's file; not proven byte for byte.
+- Tags: read back after every write. Tested on MP3, FLAC, M4A, WAV and AIFF
+  copies: the decoded audio was the same, and in the MP3s so were the other
+  tags. `BPMLOCK` is written 0, as in every file seen.
+- FLAC is written by our own code: lofty 0.22.4 overwrites the first audio byte
+  of a FLAC whose header does not end in padding [OBS]. Upstream's tag writer
+  (`rbl_db::key_tag`) has its own FLAC code as well.
 
 ## Known limits
 

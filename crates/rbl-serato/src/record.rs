@@ -9,6 +9,13 @@ pub(crate) struct Record<'a> {
     pub data: &'a [u8],
 }
 
+impl Record<'_> {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        // It was read from a u32 length, so it fits one.
+        [self.tag, &u32::try_from(self.data.len()).unwrap_or(u32::MAX).to_be_bytes(), self.data].concat()
+    }
+}
+
 /// Every record in `bytes`. Strict: a file cut short is refused, since a
 /// partial crate would import as a complete one.
 pub(crate) fn records(mut bytes: &[u8]) -> Result<Vec<Record<'_>>> {

@@ -1,8 +1,10 @@
-//! A Serato library, read-only. See `docs/perform/serato-format.md` for the formats.
+//! A Serato library: read, and written to a drive. Formats: `docs/perform/serato-format.md`.
 
 pub mod library;
 mod record;
+pub mod tag_write;
 pub mod tags;
+pub mod write;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -75,7 +75,7 @@ pub fn read(root: &Path) -> Result<Option<Library>> {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             // `._` files are what macOS leaves beside a file on a FAT drive.
             let Some(stem) = name.strip_suffix(".crate").filter(|stem| !stem.is_empty() && !name.starts_with("._")) else { continue };
-            match read_file(&path).and_then(|bytes| parse_crate(&bytes)) {
+            match read_file(&path).and_then(|bytes| read_crate(&bytes)) {
                 Ok(tracks) => { files.insert(stem.split(NESTED).map(str::to_owned).collect::<Vec<_>>(), tracks); }
                 Err(error) => {
                     tracing::warn!(%error, "a Serato crate cannot be read");
@@ -122,11 +122,12 @@ fn tree(files: BTreeMap<Vec<String>, Vec<String>>) -> Vec<Crate> {
     }).collect()
 }
 
-fn clean_path(data: &[u8]) -> String {
+pub(crate) fn clean_path(data: &[u8]) -> String {
     text(data).replace('\\', "/").trim_start_matches('/').to_owned()
 }
 
-fn parse_crate(bytes: &[u8]) -> Result<Vec<String>> {
+/// The paths a crate file lists, in its order.
+pub fn read_crate(bytes: &[u8]) -> Result<Vec<String>> {
     let mut tracks = Vec::new();
     for track in records(bytes)?.iter().filter(|r| r.tag == b"otrk") {
         let fields = records(track.data)?;

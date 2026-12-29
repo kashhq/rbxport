@@ -33,3 +33,23 @@ fn every_listed_file_reads() {
     eprintln!("files {files}, failed {failed}, no grid {no_grid}, grid points {points}, bpm {slowest:.2}-{fastest:.2}, latest first beat {latest_first:.2}s");
     eprintln!("files with cues {with_cues}, cues {cues}, loops {loops}, named {named}");
 }
+
+/// `SERATO_COPIES` names a text file listing scratch copies, one a line. They
+/// are written to: never list a file of a collection.
+#[test]
+#[ignore = "needs copies of real audio files"]
+fn writes_tags_that_read_back_and_replace_each_other() {
+    use rbl_serato::tag_write::{grid_of, write};
+    use rbl_serato::tags::{read, Beat, Cue};
+    let list = std::fs::read_to_string(std::env::var("SERATO_COPIES").unwrap()).unwrap();
+    let cue = |index, end_ms, name: &str| Cue { index, start_ms: 1_000 + u32::from(index), end_ms, rgb: [0xCC, 0, 0], name: name.into() };
+    let beats: Vec<Beat> = (0..200).map(|n| Beat { ms: 40 + n * 500, number: u8::try_from(n % 4 + 1).unwrap(), bpm_x100: 12_000 }).collect();
+    for file in list.lines() {
+        let file = std::path::Path::new(file);
+        for cues in [vec![cue(0, Some(5_000), "Loop"), cue(0, None, "Drop"), cue(7, None, "Größe")], vec![cue(2, None, "")]] {
+            write(file, &cues, &grid_of(&beats)).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let found = read(file).unwrap();
+            assert_eq!((found.cues.len(), found.grid.len()), (cues.len(), 1), "{}", file.display());
+        }
+    }
+}

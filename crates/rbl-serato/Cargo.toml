@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Reads a Serato library and the cues and beat grids Serato keeps in audio files."
+description = "Reads and writes a Serato library and the cue and grid tags in its audio files"
 
 [lints]
 workspace = true
