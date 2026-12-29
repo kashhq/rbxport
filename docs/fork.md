@@ -27,7 +27,7 @@ need no marker; their paths are listed below.
 | `src-tauri/src/perform/` | The app side: device discovery and hot-plug, the MIDI thread, the fast path into `rbl-deck`, the slow path (events to the UI), LED feedback. |
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
 | `e2e/perform-mode.spec.ts` | LIBRARY / PERFORM in a real browser. |
-| `e2e/serato-stick.spec.ts` | A Serato stick browsed and loaded in a real browser. |
+| `e2e/serato-stick.spec.ts`, `e2e/serato-export.spec.ts` | A Serato stick browsed and loaded, and the Serato export menu, in a real browser. |
 | `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
 | `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
 | `crates/rbl-deck/src/mixer/filter.rs` | The FILTER knob's low-pass and high-pass. |

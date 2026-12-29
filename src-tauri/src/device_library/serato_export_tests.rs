@@ -129,7 +129,9 @@ fn a_damaged_library_stops_the_export_before_anything_is_written() {
     std::fs::create_dir_all(rig.stick.path().join("_Serato_")).unwrap();
     std::fs::write(rig.stick.path().join("_Serato_/database V2"), b"otrk\0\0\0\x09x").unwrap();
     assert!(rig.export().is_err());
-    assert_eq!(std::fs::read_dir(rig.stick.path()).unwrap().count(), 1);
+    // On a FAT drive macOS adds a `._` file beside each it makes.
+    let names = std::fs::read_dir(rig.stick.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+    assert_eq!(names.filter(|name| !name.starts_with("._")).collect::<Vec<_>>(), ["_Serato_"]);
 }
 
 #[test]
