@@ -12,6 +12,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { Cue, RowDto } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
+import { identifyStickCues } from "@/perform/stickCues"; // FLX: cue edits on a stick
 
 const EMPTY_CUES: Cue[] = [];
 
@@ -50,7 +51,7 @@ export function useTrackCues(
     const fetch = async () => {
       const current = ++request;
       const backend = await getBackend();
-      const found = await backend.trackCues(id, device);
+      const found = identifyStickCues(await backend.trackCues(id, device), device); // FLX: ids for a stick's cues
       // The track may have changed while this was in flight.
       if (!live || current !== request) return;
       setSnapshot({ id, source: device, cues: found });

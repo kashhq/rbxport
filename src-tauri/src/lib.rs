@@ -861,6 +861,7 @@ pub fn run() {
             // Test-only: the page answering `RBXPORT_TEST_PORT`'s questions.
             test_port::test_eval_result,
             perform::perform_status, perform::perform_leds, perform::perform_resync, // FLX: the controller host's commands
+            grid::stick_cues::stick_cue_edit, // FLX: cue edits on a stick
         ])
         .build(context);
 

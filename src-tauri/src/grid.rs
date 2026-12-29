@@ -22,6 +22,8 @@ use crate::commands::{blocking, reload, write_error};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::AppState;
 
+pub mod stick_cues; // FLX: cue edits on a stick
+
 /// Grids kept for undo per track, per session. A grid is at most a few
 /// hundred kilobytes, and a hundred steps is more than a hand edits.
 const HISTORY_CAP: usize = 100;
