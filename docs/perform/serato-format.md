@@ -25,6 +25,12 @@ below up to date on an external drive.
   drive]. `%%` in a crate's file name separates it from its parent [OBS].
 - Not read: crate order (`neworder.pref`), smart crates (`Smart Crates/`).
 
+## Pads
+
+Cues keep their number, A to H. Serato numbers saved loops apart, but the
+player and the FLX4 only reach A to H, so a loop takes its own number if no cue
+has it, then the first free pad, and I to P (listed, on no pad) only when full.
+
 ## Tags in audio files
 
 - ID3 `GEOB` in MP3, WAV and AIFF. FLAC comments and M4A atoms are base64 of a

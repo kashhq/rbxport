@@ -32,7 +32,7 @@ async function addSerato(page: Page) {
     };
     backend.trackCues = () => Promise.resolve([
       { id: "", letter: "A", memory: false, positionMs: 1000, outMs: 0, colour: "#CC0000", comment: "Drop", activeLoop: false },
-      { id: "", letter: "I", memory: false, positionMs: 4000, outMs: 8000, colour: "#27AAE1", comment: "", activeLoop: false },
+      { id: "", letter: "B", memory: false, positionMs: 4000, outMs: 8000, colour: "#27AAE1", comment: "", activeLoop: false },
     ]);
   });
 }
@@ -51,7 +51,8 @@ test("a Serato crate opens, plays its cues, and takes no edit", async ({ page },
   await trackRows(page).first().locator('[role="gridcell"][data-col="title"]').dblclick();
   await expect(pad(page, "A")).toHaveAttribute("aria-pressed", "true");
   await expect(pad(page, "A")).toBeEnabled();
-  await expect(pad(page, "B")).toBeDisabled();
+  await expect(pad(page, "B")).toBeEnabled();
+  await expect(pad(page, "C")).toBeDisabled();
   await expect(player(page).getByRole("button", { name: "Set memory cue", exact: true })).toBeDisabled();
   await pad(page, "A").click({ button: "right" });
   await expect(page.getByRole("menu", { name: "Hot cue color" })).toHaveCount(0);

@@ -159,8 +159,6 @@ fn tags_of(file: &Path) -> rbl_serato::tags::Tags {
     })
 }
 
-/// Serato's eight cues are pads A to H and its eight saved loops I to P, since
-/// Serato numbers the two apart and both may use the same number.
 pub(super) async fn track_cues(path: String, track: String) -> AppResult<Vec<CueDto>> {
     blocking("device_track_cues", move || {
         let mount = connected(&path)?;
@@ -169,16 +167,40 @@ pub(super) async fn track_cues(path: String, track: String) -> AppResult<Vec<Cue
     .await
 }
 
+/// The pad of each cue and loop, 0 to 15 for A to P, in the order given.
+///
+/// Serato numbers its eight cues and eight saved loops apart, so both may use
+/// one number, but the player and the controllers only have pads A to H. A cue
+/// keeps its number. A loop takes its own when no cue has it, then the first
+/// one free, and is on I to P, listed but on no pad, only when A to H are full.
+fn pads(cues: &[&rbl_serato::tags::Cue]) -> Vec<u8> {
+    let mut taken = [false; 8];
+    let mut pads: Vec<Option<u8>> = cues.iter().map(|cue| {
+        let held = &mut taken[usize::from(cue.index)];
+        (cue.end_ms.is_none()).then(|| { *held = true; cue.index })
+    }).collect();
+    for (pad, cue) in pads.iter_mut().zip(cues).filter(|(pad, _)| pad.is_none()) {
+        let held = &mut taken[usize::from(cue.index)];
+        if !*held { *held = true; *pad = Some(cue.index); }
+    }
+    pads.into_iter().zip(cues).map(|(pad, cue)| pad.unwrap_or_else(|| {
+        match (0_u8..8).find(|&free| !taken[usize::from(free)]) {
+            Some(free) => { taken[usize::from(free)] = true; free }
+            None => 8 + cue.index,
+        }
+    })).collect()
+}
+
 fn cues_of(tags: &rbl_serato::tags::Tags) -> Vec<CueDto> {
-    tags.cues.iter().filter(|cue| cue.index < 8).map(|cue| {
-        let first = if cue.end_ms.is_some() { b'I' } else { b'A' };
+    let cues: Vec<_> = tags.cues.iter().filter(|cue| cue.index < 8).collect();
+    cues.iter().zip(pads(&cues)).map(|(cue, pad)| {
         let [r, g, b] = cue.rgb;
         CueDto {
             comment: cue.name.clone(),
             id: String::new(),
             position_ms: cue.start_ms,
             out_ms: cue.end_ms.unwrap_or(0),
-            letter: char::from(first + cue.index).to_string(),
+            letter: char::from(b'A' + pad).to_string(),
             memory: false,
             active_loop: false,
             colour: Some(format!("#{r:02X}{g:02X}{b:02X}")),

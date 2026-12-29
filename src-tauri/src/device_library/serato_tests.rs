@@ -57,12 +57,12 @@ fn every_command_that_edits_a_stick_refuses_the_format() {
 }
 
 #[test]
-fn cues_and_loops_get_pads_of_their_own() {
+fn cues_and_loops_are_read_with_their_colours_and_names() {
     let cue = |index, end_ms| rbl_serato::tags::Cue { index, start_ms: 500, end_ms, rgb: [0xCC, 0, 0x0A], name: "Drop".into() };
     let tags = rbl_serato::tags::Tags { cues: vec![cue(0, None), cue(7, None), cue(0, Some(900)), cue(8, None)], ..Default::default() };
     let found: Vec<_> = cues_of(&tags).into_iter().map(|c| (c.letter, c.position_ms, c.out_ms, c.colour.unwrap(), c.memory)).collect();
     let red = || "#CC000A".to_owned();
-    assert_eq!(found, [("A".into(), 500, 0, red(), false), ("H".into(), 500, 0, red(), false), ("I".into(), 500, 900, red(), false)]);
+    assert_eq!(found, [("A".into(), 500, 0, red(), false), ("H".into(), 500, 0, red(), false), ("B".into(), 500, 900, red(), false)]);
 }
 
 #[test]
@@ -112,4 +112,14 @@ fn a_waveform_stops_when_its_track_leaves_the_deck() {
     let asked = std::cell::Cell::new(0);
     let stopped = waveform(&file, |_| { asked.set(asked.get() + 1); false }).unwrap();
     assert_eq!((stopped.is_none(), asked.get()), (true, 1));
+}
+
+#[test]
+fn loops_go_to_pads_that_can_be_pressed() {
+    let cue = |index, end_ms| rbl_serato::tags::Cue { index, start_ms: 500, end_ms, rgb: [0; 3], name: String::new() };
+    let letters = |cues: Vec<rbl_serato::tags::Cue>| cues_of(&rbl_serato::tags::Tags { cues, ..Default::default() }).into_iter().map(|c| c.letter).collect::<String>();
+    // The loop on 1 gives way to the cue there, and never takes 4 from the loop that owns it.
+    assert_eq!(letters(vec![cue(0, Some(900)), cue(0, None), cue(1, None), cue(2, None), cue(3, Some(900))]), "EABCD");
+    let full: Vec<_> = (0..8).map(|n| cue(n, None)).chain([cue(2, Some(900))]).collect();
+    assert_eq!(letters(full), "ABCDEFGHK");
 }
