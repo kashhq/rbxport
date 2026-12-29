@@ -18,6 +18,7 @@ export const READ_ONLY_REASON = "The library is read-only. Check Library Protect
 
 /** Cue commands address collection rows, never device or loose file IDs. */
 export function cueWriteReason(trackId: string | null, readOnly: boolean, source?: DeviceTrackSource): string | undefined { // FLX: `source`
+  if (source?.format === "serato") return "Cues on a Serato USB are read-only."; // FLX:
   if (source && trackId !== null) return undefined; // FLX: a stick track's cues are on the stick, whatever the library allows
   if (trackId?.startsWith("file:")) return "That track is not in the library.";
   return trackId === null || readOnly ? READ_ONLY_REASON : undefined;

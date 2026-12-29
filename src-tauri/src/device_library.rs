@@ -262,8 +262,7 @@ fn id_from(text: &str) -> AppResult<u32> {
 pub async fn device_libraries(path: String) -> AppResult<Vec<DeviceLibraryDto>> {
     blocking("device_libraries", move || {
         let mount = connected(&path)?;
-        let libraries = readable_libraries(&mount).map_err(|error| device_error(&error));
-        serato::with_library(&mount, libraries) // FLX: and its Serato library
+        serato::with_library(&mount, readable_libraries(&mount).map_err(|error| device_error(&error))) // FLX: and its Serato library
     })
     .await
 }

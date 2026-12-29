@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { DeviceLibrary, TreeNode } from "@/ipc/types";
 import { canEditDeviceNode, deviceDropPath, deviceNodeId, deviceSource, parseDeviceNodeId, withDeviceLibraries } from "@/lib/deviceLibrary";
+import { cueWriteReason } from "@/views/player/useCueWriter";
 
 const stick: TreeNode = { id: "device:/Volumes/SET", name: "SET", kind: "device", depth: 0 };
 const crates: DeviceLibrary = {
@@ -34,6 +35,7 @@ describe("a Serato library in the Devices tree", () => {
     const nodes = under([rekordbox, crates]).slice(-5);
     expect(deviceSource(nodes[4] as TreeNode)).toMatchObject({ kind: "device", format: "serato", playlist: "2" });
     expect(nodes.some((n) => canEditDeviceNode(n))).toBe(false);
+    expect(cueWriteReason("file:/Volumes/SET/a.mp3", false, { path: "/Volumes/SET", format: "serato", trackId: 1 })).toBe("Cues on a Serato USB are read-only.");
     expect(nodes.every((n) => deviceDropPath(n, "tracks") === null)).toBe(true);
   });
 });
