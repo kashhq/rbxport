@@ -275,6 +275,7 @@ fn analyse_and_save_notated(
     }
 
     let started = std::time::Instant::now();
+    if let Some(imported) = crate::device_library::serato::finish_import(state, track_id, std::path::Path::new(path), started)? { return Ok(imported); } // FLX: an interrupted import still owes it Serato's cues and grid
     if !settings.bpm_grid && !ordered {
         let audio = rbl_audio::decode_mono(std::path::Path::new(path), Some(DECODE_CAP_SECS)).map_err(|e| decode_error(&e))?;
         return analyse_key_only(state, library, row, track_id, &audio, editor, started, notation);
@@ -504,7 +505,7 @@ fn analyse_file_with(
 }
 
 /// The analyser's waveforms as the file author takes them: the same payloads.
-fn rekordbox_waves(waves: rbl_analysis::wave_creator::Waves) -> rbl_anlz::RekordboxWaves {
+pub(crate) fn rekordbox_waves(waves: rbl_analysis::wave_creator::Waves) -> rbl_anlz::RekordboxWaves { // FLX: `pub(crate)`
     rbl_anlz::RekordboxWaves {
         pwav: waves.pwav,
         pwv2: waves.pwv2,

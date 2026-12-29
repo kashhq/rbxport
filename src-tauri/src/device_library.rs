@@ -822,7 +822,7 @@ pub async fn device_playlist_import<R: tauri::Runtime>(
 fn device_analysis_proofs(plan: &ImportPlan, carried: &[(PathBuf, MissingFile)]) -> HashMap<PathBuf, import_retry::Source> {
     carried.iter().filter_map(|(copy, stick)| {
         let proof = check_import_volume(&plan.owner, &plan.mount)
-            .and_then(|()| prepare_stick_analysis(&plan.mount, "", copy, stick))
+            .and_then(|()| if stick.format == serato::FORMAT { Ok(serato::no_analysis()) } else { prepare_stick_analysis(&plan.mount, "", copy, stick) }) // FLX: `serato`
             .and_then(|analysis| check_copy_proof(stick, copy, &analysis));
         match proof {
             Ok(source) => Some((copy.clone(), source)),
@@ -919,7 +919,7 @@ fn copy_destination(chosen: Option<&str>) -> AppResult<PathBuf> {
 /// Reads the stick and plans the import against the collection.
 fn read_plan(state: &AppState, path: &str, format: &str, id: &str) -> AppResult<ImportPlan> {
     let mount = connected(path)?;
-    if format == serato::FORMAT { return Err(serato::import_refusal()); } // FLX:
+    if format == serato::FORMAT { return serato::read_plan(state, &mount, id_from(id)?); } // FLX:
     let (format, id) = (format_from(format)?, id_from(id)?);
     let stick = StickTracks::read(&mount, format)?;
     let Some(node) = stick.library.node(id).filter(|n| !n.folder) else {
@@ -1172,6 +1172,7 @@ fn prepare_stick_analysis(
     copy: &Path,
     stick: &MissingFile,
 ) -> AppResult<PreparedDeviceAnalysis> {
+    if stick.format == serato::FORMAT { return serato::prepare_analysis(content, copy, stick.bpm_x100, &stick.key); } // FLX: from the copy's own tags
     let mut source = Vec::new();
     let mut read = |relative: &Path| -> AppResult<Option<rbl_anlz::Anlz>> {
         let Some(at) = import_analysis_path(mount, relative)? else {
@@ -1565,7 +1566,7 @@ fn carry_imported_analysis(
                 }
                 bytes = bytes.saturating_add(size);
                 batch.push(item);
-                if batch.len() >= DEVICE_IMPORT_BATCH_TRACKS || bytes >= DEVICE_IMPORT_BATCH_BYTES {
+                if stick.format == serato::FORMAT || batch.len() >= DEVICE_IMPORT_BATCH_TRACKS || bytes >= DEVICE_IMPORT_BATCH_BYTES { // FLX: `serato` decodes each file, so each is saved at once
                     apply_stick_analysis_batch(
                         state,
                         mount,
