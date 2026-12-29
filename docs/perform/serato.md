@@ -1,7 +1,7 @@
-# Serato: notes before any code
+# Serato: early research
 
-Nothing is built. Audio on a Serato stick plays through Explorer, without
-crates or cues. Collected 2026-12-28 from the projects named; none of it has
+Research from before any code; what is built is in `serato-format.md`. The
+owner runs Serato DJ Pro 4.0.7. Collected 2026-12-28 from the projects named; none of it has
 been checked against a real Serato stick.
 
 - Serato DJ Pro 4 and 5 keep the library in SQLite

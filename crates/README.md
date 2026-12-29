@@ -45,6 +45,7 @@ These crates are independent of Tauri; application coordination belongs in
 | Crate | Responsibility |
 | --- | --- |
 | [rbl-controller](rbl-controller/README.md) | DJ-controller MIDI to typed events, and LED state to MIDI. |
+| [rbl-serato](rbl-serato/README.md) | Reads a Serato library and the cues and grids in its tracks. |
 
 ## First change
 

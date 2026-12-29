@@ -1530,7 +1530,7 @@ export interface SyncMigrationBinding {
 }
 
 /** One of the two libraries a stick can hold: `export.pdb` or `exportLibrary.db`. */
-export type DeviceFormat = "deviceLibrary" | "oneLibrary";
+export type DeviceFormat = "deviceLibrary" | "oneLibrary" | "serato"; // FLX: serato
 
 export interface DeviceTrackSource { path: string; format: DeviceFormat; trackId: number }
 

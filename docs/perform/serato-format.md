@@ -1,0 +1,45 @@
+# Serato formats, as `rbl-serato` reads them
+
+Browsing and importing only read the stick. Nothing here writes to it; tags are
+written only to USB copies made by an export, never to the collection's files.
+
+Sources: [DOC] Holzhaus/serato-tags, triseratops and the Mixxx wiki and source;
+[OBS] a Serato DJ Pro 4.0.7 library and 524 MP3 files it tagged, on macOS.
+No Serato stick has been read yet: [UNKNOWN] whether 4.x keeps the older files
+below up to date on an external drive.
+
+## Library
+
+- 4.0.7 keeps its main library in SQLite (`Library/master.sqlite` and
+  `root.sqlite`, schema 202) and tracks imports from and exports to the older
+  files (`dbv2_status`, `last_seen_dbv2_library`) [OBS]. We read the older files.
+- `_Serato_/database V2` and `Subcrates/*.crate` [DOC]: records of a 4-byte tag,
+  a u32 BE length and content, no header. The tag's first letter is its type:
+  `b` bool, `o`/`r` nested, `p` path and `t` text (UTF-16BE), `u` u32 BE.
+  `s` is u16 or signed 32-bit, sources disagree; we read none. Unknown tags are
+  skipped.
+- Track `otrk`: `pfil` path, `tsng` title, `tart`, `talb`, `tgen`, `tcom`
+  comment, `tlbl`, `tkey`, `tbpm`, `tlen`, `uadd` date added. Crate track:
+  `otrk` holding `ptrk`.
+- Paths are relative to the drive, no leading slash [DOC; OBS for the main
+  drive]. `%%` in a crate's file name separates it from its parent [OBS].
+- Not read: crate order (`neworder.pref`), smart crates (`Smart Crates/`).
+
+## Pads
+
+Cues keep their number, A to H. Serato numbers saved loops apart, but the
+player and the FLX4 only reach A to H, so a loop takes its own number if no cue
+has it, then the first free pad, and I to P (listed, on no pad) only when full.
+
+## Tags in audio files
+
+- ID3 `GEOB` in MP3, WAV and AIFF. FLAC comments and M4A atoms are base64 of a
+  MIME type, empty name and frame name, then the same content [DOC, untested on
+  real files].
+- `Serato Markers2`: `01 01` + base64 (line feeds, no padding, sometimes one
+  character too many) of `01 01` + entries [OBS for cues; no loop seen].
+  Stored colours are not the ones DJ Pro shows; the mapping is unknown [DOC].
+- `Serato BeatGrid`: positions are seconds [OBS: consistent, not checked by ear].
+- `Serato Markers_` is the older cue tag. The docs say Serato prefers it when
+  both exist; 4.0.7 wrote none [OBS], so it is not read. Files from older
+  versions may differ.

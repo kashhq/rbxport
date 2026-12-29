@@ -21,9 +21,12 @@ need no marker; their paths are listed below.
 | Path | What |
 | --- | --- |
 | `crates/rbl-controller/` | Tauri-free controller logic: MIDI bytes ⇄ typed events, LED model, per-controller maps (FLX4 first). |
+| `crates/rbl-serato/` | Reads a Serato library and its tags. Tauri-free, read-only. |
+| `src-tauri/src/device_library/serato.rs`, `src-tauri/src/device_library/serato_tests.rs` | Serato in the Devices tree: rows, cues, grid and an in-memory waveform. |
 | `src-tauri/src/perform/` | The app side: device discovery and hot-plug, the MIDI thread, the fast path into `rbl-deck`, the slow path (events to the UI), LED feedback. |
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
 | `e2e/perform-mode.spec.ts` | LIBRARY / PERFORM in a real browser. |
+| `e2e/serato-stick.spec.ts` | A Serato stick browsed and loaded in a real browser. |
 | `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
 | `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
 | `crates/rbl-deck/src/mixer/filter.rs` | The FILTER knob's low-pass and high-pass. |
@@ -106,11 +109,21 @@ marked. Add to this list in the same change as the edit.
   - `src/views/player/useTrackCues.ts`: `identifyStickCues` around the fetch.
 - `scripts/check-bundle-size.ts` (1): 5 KB added to upstream's total-bundle
   limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
+- Serato sticks (`docs/perform/serato-format.md`), under the format name
+  `serato`, which upstream's `format_from` refuses, so every stick edit does:
+  - `src-tauri/src/device_library.rs` (5): `mod serato`; `device_libraries`
+    adds the Serato library; `open_view`, `device_track_cues` and `read_plan`
+    branch on the format first. A new upstream reader needs the same branch.
+  - `src-tauri/src/commands.rs` (5): `track_beats` branches on the format, and
+    `deck_load` calls `serato::loaded` for the metronome grid and waveform.
+  - `src-tauri/Cargo.toml` (1): the `rbl-serato` dependency.
+  - `src/ipc/types.ts` (1) and `src/lib/deviceLibrary.ts` (6): the format, its
+    node ids and name, and its place directly under the stick.
 - `e2e/cue-control-routing.spec.ts`: upstream expects a USB track's cues to be
   read-only. Ours are editable, so two tests expect the pads and menus enabled;
   the check that nothing is written to the collection stays.
 - `crates/README.md`: a `## Performance (fork)` table listing
-  `rbl-controller`, marked `FLX:` on its heading.
+  `rbl-controller` and `rbl-serato`, marked `FLX:` on its heading.
 - The cue (headphone) bus, a second stereo pair on output lanes 3–4, opt-in
   through `StreamWish::cue`; the logic is ours in `crates/rbl-deck/src/cue.rs`
   and `tests/cue.rs`. `FLX:` lines per file:

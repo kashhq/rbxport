@@ -22,8 +22,8 @@ export interface DeviceNodeRef {
 
 const PREFIX = "devlib:";
 const ROLES: Record<DeviceNodeRole, string> = { library: "lib", allTracks: "all", playlists: "root", node: "node" };
-const FORMATS: Record<DeviceFormat, string> = { deviceLibrary: "pdb", oneLibrary: "one" };
-const ID = /^devlib:(logical-)?(pdb|one):(lib|all|root|node):(\d+):([^]*)$/;
+const FORMATS: Record<DeviceFormat, string> = { deviceLibrary: "pdb", oneLibrary: "one", serato: "serato" }; // FLX: serato
+const ID = /^devlib:(logical-)?(pdb|one|serato):(lib|all|root|node):(\d+):([^]*)$/; // FLX: serato
 const DIAGNOSTICS = "device-diagnostics:";
 
 /** A node's id: what it is, in which library, on which stick. The path goes last, since it may hold colons. */
@@ -38,7 +38,7 @@ export function parseDeviceNodeId(id: string): DeviceNodeRef | null {
   const [, logical, format = "", role = "", node = "", path = ""] = match;
   return {
     path,
-    format: format === "pdb" ? "deviceLibrary" : "oneLibrary",
+    format: format === "serato" ? "serato" : format === "pdb" ? "deviceLibrary" : "oneLibrary", // FLX: serato
     role: (Object.keys(ROLES) as DeviceNodeRole[]).find((r) => ROLES[r] === role) ?? "node",
     id: node,
     ...(logical ? { logical: true } : {}),
@@ -69,6 +69,7 @@ export const DEVICE_ASKS = {
 export const LIBRARY_NAMES: Record<DeviceFormat, string> = {
   deviceLibrary: "Device Library",
   oneLibrary: "OneLibrary",
+  serato: "Serato", // FLX:
 };
 
 /**
@@ -125,7 +126,8 @@ export function withDeviceLibraries(
       });
     }
     for (const library of libraries) {
-      pushLibrary(library, device.depth + (primary ? 2 : 1), false, primary ? "diagnostic" : undefined);
+      const serato = library.format === "serato"; // FLX: beside the diagnostics, not one of them, and never edited
+      pushLibrary(library, device.depth + (primary && !serato ? 2 : 1), false, primary || serato ? "diagnostic" : undefined); // FLX:
     }
   }
   return out;

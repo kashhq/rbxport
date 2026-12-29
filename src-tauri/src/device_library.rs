@@ -21,6 +21,7 @@ use crate::dto::{cue_colour_css, CueDto, DeviceTrackSourceDto, RowCueDto, RowDto
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::{sort_from_wire, AppState};
 
+pub(crate) mod serato; // FLX: a Serato library on the stick, read-only
 #[path = "device_import_retry.rs"]
 mod import_retry;
 
@@ -261,7 +262,7 @@ fn id_from(text: &str) -> AppResult<u32> {
 pub async fn device_libraries(path: String) -> AppResult<Vec<DeviceLibraryDto>> {
     blocking("device_libraries", move || {
         let mount = connected(&path)?;
-        readable_libraries(&mount).map_err(|error| device_error(&error))
+        serato::with_library(&mount, readable_libraries(&mount).map_err(|error| device_error(&error))) // FLX: and its Serato library
     })
     .await
 }
@@ -918,6 +919,7 @@ fn copy_destination(chosen: Option<&str>) -> AppResult<PathBuf> {
 /// Reads the stick and plans the import against the collection.
 fn read_plan(state: &AppState, path: &str, format: &str, id: &str) -> AppResult<ImportPlan> {
     let mount = connected(path)?;
+    if format == serato::FORMAT { return Err(serato::import_refusal()); } // FLX:
     let (format, id) = (format_from(format)?, id_from(id)?);
     let stick = StickTracks::read(&mount, format)?;
     let Some(node) = stick.library.node(id).filter(|n| !n.folder) else {
@@ -1841,6 +1843,7 @@ fn audio_alias_key(mount: &Path, relative: &str) -> Option<String> {
 /// Opens a library on a stick as a view: one playlist's tracks in its
 /// order, or with playlist `0`, every track.
 pub async fn open_view(state: &State<'_, Arc<AppState>>, path: String, format: String, playlist: String, spec: &ViewSpecDto) -> AppResult<ViewHandleDto> {
+    if format == serato::FORMAT { return serato::open_view(state, path, playlist, spec).await; } // FLX:
     let handle = Arc::clone(state);
     let parsed = rbl_index::ViewSpec {
         source: rbl_index::TrackSource::Collection,
@@ -2214,6 +2217,7 @@ pub fn fetch_rows(view: &DeviceView, offset: u32, len: u32) -> AppResult<Vec<Row
 /// files never carry this source identity and retain the collection route.
 #[tauri::command]
 pub async fn device_track_cues(path: String, format: String, device_track_id: u32, track: String) -> AppResult<Vec<CueDto>> {
+    if format == serato::FORMAT { return serato::track_cues(path, track).await; } // FLX:
     blocking("device_track_cues", move || {
         const MEMORY_CSS: [&str; 8] = ["#E778F1", "#E33122", "#EBA44A", "#F4E458", "#66DD42", "#56BDF3", "#204FEF", "#8B1EEF"];
         let mount = connected(&path)?;

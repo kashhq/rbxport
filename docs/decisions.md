@@ -232,3 +232,14 @@ Why: the research was done in a conversation and would be lost.
 Decision: browse, play and import a Serato USB first; export after a small
 stick has been tried in real Serato. Findings are in `docs/perform/serato.md`.
 Consequence: the Serato version the owner uses is needed before export.
+
+## 2026-12-28 — A Serato stick is a read-only format in the device view
+
+Why: Serato is neither of upstream's two stick formats, and every rekordbox
+edit path must stay away from it.
+Decision: rows use upstream's device view under the format name `serato`, which
+`format_from` refuses, so edits fail closed. We read `database V2` and crates,
+not 4.x's SQLite. Import is a separate change that must bring cues and grid:
+an imported track is matched, not updated, by a later import.
+Consequence: a new upstream command that reads a stick needs a `serato` branch;
+one that writes needs nothing. Waveforms live in memory, only while loaded.
