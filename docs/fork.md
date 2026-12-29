@@ -106,6 +106,9 @@ marked. Add to this list in the same change as the edit.
   - `src/views/player/useTrackCues.ts`: `identifyStickCues` around the fetch.
 - `scripts/check-bundle-size.ts` (1): 5 KB added to upstream's total-bundle
   limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
+- `e2e/cue-control-routing.spec.ts`: upstream expects a USB track's cues to be
+  read-only. Ours are editable, so two tests expect the pads and menus enabled;
+  the check that nothing is written to the collection stays.
 - `crates/README.md`: a `## Performance (fork)` table listing
   `rbl-controller`, marked `FLX:` on its heading.
 - The cue (headphone) bus, a second stereo pair on output lanes 3–4, opt-in
