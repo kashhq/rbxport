@@ -1,0 +1,23 @@
+.switch {
+  display: flex;
+  flex: none;
+  height: 20px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--c-raised);
+}
+.side {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: var(--c-icon-off);
+  font-size: var(--f-size-xs);
+  font-weight: 700;
+  cursor: pointer;
+}
+.side:hover { color: var(--c-icon-on); }
+.side[aria-pressed="true"] { background: var(--c-accent); color: var(--c-icon-on); }
+.offer { width: 6px; height: 6px; border-radius: 50%; background: var(--c-meter-green); }

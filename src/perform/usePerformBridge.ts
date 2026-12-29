@@ -16,6 +16,7 @@ import { onPerformEvent, performLeds, performStatus } from "@/ipc/perform";
 import type { DeckId, DeckTick, Tick } from "@/ipc/types";
 import { runCommand } from "@/lib/commands";
 import { performDeckState, usePerformDeckState, type PerformDeckState } from "./deckState";
+import { publishController } from "./connection";
 import { commandsFor, isPress } from "./mapping";
 import type { PerformDeckLeds, PerformEvent, PerformLeds } from "./types";
 
@@ -123,6 +124,9 @@ export function usePerformBridge(): PerformBridgeState {
       stop?.();
     };
   }, []);
+
+  useEffect(() => publishController(connected), [connected]);
+  useEffect(() => () => publishController(null), []);
 
   // Engine state, only while a controller is there to show it.
   const linked = connected !== null;

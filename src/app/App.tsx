@@ -115,6 +115,7 @@ import { useTooltip } from "@/store/usePreferences";
 import { useTranslation } from "@/i18n";
 import { useNativeMenu } from "@/store/useNativeMenu";
 import { usePublishPerformSync } from "@/perform/deckState"; // FLX: controller LEDs
+import { usePerformMode } from "@/perform/usePerformMode"; // FLX: LIBRARY / PERFORM
 
 interface PlaylistTree {
   nodes: readonly TreeNode[];
@@ -126,6 +127,7 @@ interface PlaylistTree {
 const SHELL_COMMANDS: ReadonlySet<Action> = new Set<Action>([
   "volumeUp", "volumeDown", "mute", "focusSearch", "clearSearch",
   "zoomIn", "zoomOut", "zoomReset",
+  "togglePerformMode", // FLX: LIBRARY / PERFORM
 ]);
 
 /**
@@ -652,14 +654,16 @@ function AppBody() {
   const compatibilityFormat = prefs.preferences.usbExport.maximumCompatibility ? prefs.preferences.usbExport.conversionFormat : undefined;
   /** How much of the window the deck takes, kept across restarts. */
   const [layout, setLayout] = useState<PlayerLayout>(restored.layout);
+  const performMode = usePerformMode({ layout, setLayout, panels: { info: [infoOpen, setInfoOpen], myTag: [myTagOpen, setMyTagOpen], sub: [subOpen, setSubOpen], palette: [paletteOpen, setPaletteOpen] } }); // FLX: LIBRARY / PERFORM
+  const { stage } = performMode; // FLX: the decks that are mounted; `layout` is what is drawn
   /**
    * The Traffic Light: which deck's key the browser lights rows against —
    * the MASTER menu above the track list. The key itself is that deck's
    * loaded track's, so it follows the master when the master moves.
    */
   const [trafficLight, setTrafficLight] = useState<TrafficLightSource>(restored.trafficLight);
-  const activeTrafficLight = trafficLight === "b" && deckCount(layout) < 2 ? "a" : trafficLight;
-  const trafficDeck: DeckId = deckCount(layout) < 2 ? "a" : activeTrafficLight === "master" ? (syncMaster ?? "a") : activeTrafficLight;
+  const activeTrafficLight = trafficLight === "b" && deckCount(stage) < 2 ? "a" : trafficLight; // FLX: stage
+  const trafficDeck: DeckId = deckCount(stage) < 2 ? "a" : activeTrafficLight === "master" ? (syncMaster ?? "a") : activeTrafficLight; // FLX: stage
   /*
    * A new track on the master deck, or none, hands MASTER to the other deck
    * when that one holds a track, as rekordbox does: the deck that was
@@ -671,7 +675,7 @@ function AppBody() {
    */
   const masterTrackId = (syncMaster === "b" ? playerTrackB : playerTrack)?.id ?? null;
   const otherTrackId = (syncMaster === "b" ? playerTrack : playerTrackB)?.id ?? null;
-  const twoDecks = deckCount(layout) >= 2;
+  const twoDecks = deckCount(stage) >= 2; // FLX: stage
   const masterHeld = useRef({ deck: syncMaster, track: masterTrackId });
   useEffect(() => {
     const held = masterHeld.current;
@@ -786,14 +790,15 @@ function AppBody() {
     });
     return () => { current = false; };
   }, [viewPrefs.resetLinkColorsOnExit, refuse]);
-  const changeLayout = useCallback((next: PlayerLayout) => {
+  const changeLayout = useEventCallback((next: PlayerLayout) => { // FLX: stable, so the menu and TopBar keep it while it reads the mode
+    if (performMode.chooseLayout(next)) return; // FLX: LIBRARY / PERFORM
     if (hidesSecondDeck(layout, next)) {
       // Pausing in the engine retains deck B's track and position while its
       // view is hidden. See docs/reference/layout-hidden-decks.md.
       void getBackend().then(backend => backend.deckPause("b")).catch(error => refuse(errorMessage(error)));
     }
     setLayout(next);
-  }, [layout, refuse]);
+  }); // FLX: useEventCallback takes no dependencies
   const deviceLibraryError = useEventCallback((text: string) => refuse(t(text)));
   const deviceLibraries = useDeviceLibraries(devices, deviceLibraryError);
   const stopJob = useCallback((id: number) => jobs.stop(id), [jobs]);
@@ -1769,7 +1774,7 @@ function AppBody() {
    */
   const continuePlaylist = useEventCallback(async () => {
     const from = continuation.current;
-    if (!from || !continuesFrom(from.position.spec.source, layout)) return;
+    if (!from || !continuesFrom(from.position.spec.source, stage)) return; // FLX: stage
     await loadAdjacentRow("next", true);
   });
 
@@ -3535,7 +3540,7 @@ function AppBody() {
   const scriptHandlers = useEventCallback((): Readonly<Record<string, ScriptHandler>> => ({
     "deck.load": async ({ deck, row }) => {
       const id: DeckId = deck === "b" ? "b" : "a";
-      if (deckCount(layout) < deckNumber(id)) {
+      if (deckCount(stage) < deckNumber(id)) { // FLX: stage
         throw new Error(`Deck ${deckNumber(id)} is not in this layout. Choose a layout with ${deckNumber(id)} players from the View menu.`);
       }
       const track = row as RowDto;
@@ -3737,7 +3742,7 @@ function AppBody() {
     exportRunning, paletteOpen,
   ]);
   const subList = useMemo(() => ({
-    loadedTracks, onDragTracks: receiveTrackDrag, onDragError: refuse, players: deckCount(layout), onLoadTrack: loadTrack,
+    loadedTracks, onDragTracks: receiveTrackDrag, onDragError: refuse, players: deckCount(stage), onLoadTrack: loadTrack, // FLX: stage
     onShowInformation: showInformation, onShowInFinder: revealTrack, onRate: rateTrack,
     onComment: commentTrack, onEditColor: editTrackColor, onRenameColors: renameColors, onResetPlayCount: resetPlayCount, onConvertMemoryCues: convertMemoryCues,
     onRemoveFromCollection: removeFromCollection, onImportToCollection: importToCollection,
@@ -3752,7 +3757,7 @@ function AppBody() {
     onRemoveTracksFromHistory: removeTracksFromHistory, onReorderPlaylist: reorderPlaylist,
     onDropFilesIntoPlaylist: importDroppedFilesTo, onAnalyseTracks: analyseTracks,
   }), [
-    loadedTracks, receiveTrackDrag, layout, loadTrack, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, editTrackColor, renameColors, resetPlayCount,
+    loadedTracks, receiveTrackDrag, stage, loadTrack, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, editTrackColor, renameColors, resetPlayCount, // FLX: stage
     convertMemoryCues, removeFromCollection, importToCollection, autoRelocate, relocate, analysisLock, addToPlaylist,
     addToTagList, removeFromTagList, reloadTag, exportTrackTo, menuPlaylists, menuDevices,
     editTrackField, readOnly, explainEditLock, pendingEdits, draggedTracks, addDraggedTo,
@@ -3794,11 +3799,12 @@ function AppBody() {
         onOpenSettings={openViewSettings}
         layout={layout}
         onLayoutChange={changeLayout}
+        performing={performMode.performing} // FLX: LIBRARY / PERFORM
       />
       {/* Full Browser draws no deck at all, and no gutter under one. */}
-      {deckCount(layout) > 0 ? (
+      {deckCount(stage) > 0 ? ( // FLX: stage
         <div
-          className={styles.decks}
+          className={`${styles.decks} ${performMode.decksClass}`} // FLX: LIBRARY / PERFORM
           data-mixer={deckCount(layout) > 1 ? "" : undefined}
         >
           {/* One transport column for the pair, as rekordbox draws it: deck A
@@ -3828,7 +3834,7 @@ function AppBody() {
           {/* Only with two decks. The one-player layout has no mixer and no
               crossfader, which is what rekordbox does — and what keeps a deck
               nobody has touched a fader for playing at the level of its file. */}
-          {deckCount(layout) > 1 ? <MixerStrip onOffAirChange={setOffAir} onTrimMute={reportTrimMute} /> : null}
+          {deckCount(stage) > 1 ? <MixerStrip onOffAirChange={setOffAir} onTrimMute={reportTrimMute} /> : null /* FLX: stage */}
           <Player
             track={playerTrack}
             loadIntent={loadIntents.a}
@@ -3854,7 +3860,7 @@ function AppBody() {
             jumpSize={jumpSize.a}
             onJumpSize={deckCount(layout) > 1 && dual ? setLinkedJump : setJumpA}
             publishSync={publishSync.a}
-            {...(deckCount(layout) > 1 ? { peerSync: peerSync.a } : {})}
+            {...(deckCount(stage) > 1 ? { peerSync: peerSync.a } : {}) /* FLX: stage */}
             isMaster={syncMaster === "a"}
             onMaster={masterA}
             synced={isFollowing(sync, "a")}
@@ -3862,7 +3868,7 @@ function AppBody() {
             onLoadedTrack={reportLoaded.a}
             onStartPlaying={twoDecks ? undefined : startedPlayingA}
             onMasterPlayback={twoDecks ? setMasterPlaybackA : undefined}
-            onSyncToggle={deckCount(layout) > 1 ? toggleSync.a : undefined}
+            onSyncToggle={deckCount(stage) > 1 ? toggleSync.a : undefined} // FLX: stage
             leaderBpmX100={syncMaster === "a" ? null : leaderBpmX100}
             onPlayingBpm={reportPlayingBpm.a}
             publishGridFollow={publishGridFollow.a}
@@ -3870,7 +3876,7 @@ function AppBody() {
             onKeyShift={reportKeyShift.a}
             readOnly={readOnly}
           />
-          {deckCount(layout) > 1 ? (
+          {deckCount(stage) > 1 ? ( // FLX: stage
             <Player
               deck="b"
               track={playerTrackB}
@@ -4077,7 +4083,7 @@ function AppBody() {
           onDropTracks={selectedNode?.kind === "playlist" ? addDraggedTo : undefined}
           onDragError={refuse}
           onDropFiles={importDroppedFilesIntoOpen}
-          players={deckCount(layout)}
+          players={deckCount(stage)} // FLX: stage
           onLoadTrack={loadTrack}
           onRate={rateTrack}
           onComment={commentTrack}

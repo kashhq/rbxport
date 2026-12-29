@@ -860,7 +860,7 @@ pub fn run() {
             scripting::script_preferences,
             // Test-only: the page answering `RBXPORT_TEST_PORT`'s questions.
             test_port::test_eval_result,
-            perform::perform_status, perform::perform_leds, // FLX: the controller host's commands
+            perform::perform_status, perform::perform_leds, perform::perform_resync, // FLX: the controller host's commands
         ])
         .build(context);
 

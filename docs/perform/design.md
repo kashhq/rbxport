@@ -74,6 +74,18 @@ at 200 ms, and writes the full LED state. A
 disconnect (send error) returns to polling. The keep-alive thread is the
 RX3 lease pattern in `src-tauri/src/rx3_link.rs`.
 
+## LIBRARY and PERFORM
+
+The switch in the top bar, and command + E (rebindable in the Keyboard pane).
+
+| | PERFORM | LIBRARY |
+| --- | --- | --- |
+| Drawn | 2 PLAYER; Information, My Tag, sub-browser and palette closed | The layout and panels it was left with |
+| Mounted | Both decks and the mixer | The same after PERFORM (`parked`), so the set plays on and the controller still works |
+
+A connected controller lights a dot on PERFORM. It never switches by itself.
+PERFORM survives a restart, with the library's arrangement behind it.
+
 ## Not changing
 
 - `useHotCues`, `deckQuantize.ts`, `sync.ts`: untouched. `Player.tsx` has only

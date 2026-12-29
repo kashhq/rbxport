@@ -18,6 +18,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeckId, EqBand } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
+import { performResync } from "@/ipc/perform"; // FLX: hardware mixer
 import { crossfaderAirReporter } from "@/lib/syncMaster";
 import { keyMap } from "@/lib/keyPresets";
 import { detectPlatform, dispatchBinding, eqKillBand } from "@/lib/shortcuts";
@@ -63,6 +64,7 @@ function flatten(deck: DeckId) {
       backend.setChannelTrim(deck, 1),
       ...BANDS.map((band) => backend.setChannelKill(deck, band.id, false)),
     ]);
+    await performResync(); // FLX: a connected controller keeps its knobs
   })().catch(() => {});
 }
 
@@ -241,11 +243,13 @@ export interface MixerStripProps {
 export function MixerStrip({ crossfade = 0.5, onCrossfade, onOffAirChange, onTrimMute }: MixerStripProps) {
   const [at, setAt] = useState(crossfade);
   const track = useRef<HTMLDivElement>(null);
+  const placed = useRef(false); // FLX: the mount's own crossfade, not a move, gives way to the hardware
 
   useEffect(() => {
     void (async () => {
       const backend = await getBackend();
       await backend.setCrossfade(at);
+      if (!placed.current) { placed.current = true; await performResync(); } // FLX: hardware mixer
     })().catch(() => {});
     onCrossfade?.(at);
   }, [at, onCrossfade]);
@@ -270,6 +274,7 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade, onOffAirChange, onTri
     void (async () => {
       const backend = await getBackend();
       await backend.setCrossfade(0.5);
+      await performResync(); // FLX: hardware mixer
     })().catch(() => {});
   }, []);
 

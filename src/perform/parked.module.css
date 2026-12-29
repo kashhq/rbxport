@@ -1,0 +1,10 @@
+/* The decks App.tsx keeps mounted while the library's own layout is shown
+   (performMode.ts). Each class is doubled so it outranks upstream's `display`
+   on the same elements whatever order the stylesheets load in. */
+.allHidden.allHidden { display: none; }
+
+/* 1 PLAYER and SIMPLE PLAYER draw deck A alone. The order inside the decks
+   there is mixer strip, deck A, deck B, gutter: the transport rail is only
+   drawn with two. e2e/perform-mode.spec.ts fails if a sync changes it. */
+.onlyDeckA.onlyDeckA > :nth-child(1),
+.onlyDeckA.onlyDeckA > :nth-child(3) { display: none; }
