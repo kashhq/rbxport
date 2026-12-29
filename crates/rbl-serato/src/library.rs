@@ -122,7 +122,7 @@ fn tree(files: BTreeMap<Vec<String>, Vec<String>>) -> Vec<Crate> {
     }).collect()
 }
 
-fn clean_path(data: &[u8]) -> String {
+pub(crate) fn clean_path(data: &[u8]) -> String {
     text(data).replace('\\', "/").trim_start_matches('/').to_owned()
 }
 

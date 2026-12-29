@@ -1,7 +1,8 @@
 /**
  * The controller host's IPC: `perform_status`, `perform_leds`,
  * `perform_resync` and the `perform:event` stream (see `src/perform/types.ts` for the contract),
- * and `stick_cue_edit`, the cue edits on a USB track.
+ * `stick_cue_edit`, the cue edits on a USB track, and
+ * `export_playlist_to_serato`, Export Playlist for Serato.
  *
  * Kept out of the `Backend` interface on purpose: this is the fork's surface
  * (`docs/fork.md`), and adding it to `Backend` would mean editing upstream's
@@ -10,7 +11,7 @@
  */
 import type { PerformEvent, PerformLeds, PerformStatus, StickCueEdit } from "@/perform/types";
 import { tauriInvoke } from "./invoke";
-import type { DeviceTrackSource } from "./types";
+import type { DeviceTrackSource, ExportReport } from "./types";
 
 // The same test `client.ts` makes: the mock backend runs exactly when this is false.
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -46,6 +47,13 @@ export async function stickCueEdit(track: string, source: DeviceTrackSource, edi
   if (!isTauri) throw new Error("Cues on a USB can only be saved in the desktop app.");
   const invoke = await tauriInvoke();
   await invoke<void>("stick_cue_edit", { track, source, edit });
+}
+
+/** Used by: `src/perform/seratoExport.ts`. Reports as upstream's `exportPlaylist` does. */
+export async function exportPlaylistToSerato(playlist: string, destination: string): Promise<ExportReport> {
+  if (!isTauri) throw new Error("A Serato export can only be written in the desktop app.");
+  const invoke = await tauriInvoke();
+  return invoke<ExportReport>("export_playlist_to_serato", { playlist, destination });
 }
 
 /** Resolves to the unsubscribe once the listener is in place. */

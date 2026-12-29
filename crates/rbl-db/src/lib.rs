@@ -232,7 +232,7 @@ pub fn is_rekordbox_app_running() -> bool {
     process_running(is_rekordbox_app)
 }
 
-fn process_running(matches: impl Fn(&str) -> bool) -> bool {
+pub fn process_running(matches: impl Fn(&str) -> bool) -> bool { // FLX: `pub`, to look for Serato
     use sysinfo::{ProcessRefreshKind, RefreshKind, System};
     let sys = System::new_with_specifics(
         RefreshKind::new().with_processes(ProcessRefreshKind::new()),

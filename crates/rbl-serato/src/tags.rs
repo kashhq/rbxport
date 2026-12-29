@@ -22,8 +22,8 @@ use lofty::mpeg::MpegFile;
 
 use crate::Result;
 
-const MARKERS: &str = "Serato Markers2";
-const GRID: &str = "Serato BeatGrid";
+pub(crate) const MARKERS: &str = "Serato Markers2";
+pub(crate) const GRID: &str = "Serato BeatGrid";
 
 /// A hot cue or saved loop. Serato has eight of each, numbered from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]

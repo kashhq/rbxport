@@ -19,7 +19,6 @@ been checked against a real Serato stick.
   be closed while its files are written.
 - rb2serato measured MP3 positions a median of 8 ms before rekordbox's.
 - `triseratops` 0.1.0 and 0.2.0 are MPL-2.0; 0.0.x were AGPL-3.0-or-later.
-- Tagging has to be a step inside `rbl-export`, as CDJ conversion is. A pass
-  afterwards would change files against the manifest, and the next sync could
-  replace them with untagged copies. Tags go on USB copies only
-  (`docs/decisions.md`).
+- Tagging the rekordbox export's own copies afterwards would change files
+  against its manifest, and the next sync could replace them. So the Serato
+  export makes copies of its own (`serato-format.md`, Export).
