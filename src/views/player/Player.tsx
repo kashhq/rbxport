@@ -1032,7 +1032,7 @@ export const Player = memo(function Player({
   const [panel, setPanel] = useState<CuePanel>("memory");
   const [renamingCue, setRenamingCue] = useState<{ id: string; text: string } | null>(null);
   const [cueColorMenu, setCueColorMenu] = useState<{x: number; y: number; cue: Cue} | null>(null);
-  const writeCue = useCueWriter(onError, track?.id ?? null);
+  const writeCue = useCueWriter(onError, track?.id ?? null, track?.deviceSource); // FLX: `deviceSource`
   /**
    * Where CUE returns to. A track opens on its first memory cue, which is
    * where rekordbox and a CDJ both put the playhead, and CUE moves it from
@@ -1583,6 +1583,7 @@ export const Player = memo(function Player({
   });
   const hot = useHotCues({
     trackId: playback.idle ? null : track?.id ?? null,
+    deviceSource: track?.deviceSource, // FLX: cue edits on a stick
     cues, positionSeconds, seek, play: playFromCue, playing: deckPlaying, jumpAt, setLoop: playback.setLoop,
     activeLoop: playingLoop, beatLoopBeats, exitLoop: leaveLoop,
     onLaunch: advancedPrefs.smartCue ? updateSmartCue : undefined,
@@ -1886,6 +1887,7 @@ export const Player = memo(function Player({
   // Auto Beat Loop's length when it is the one AU set (#411).
   const memory = useMemoryCues({
     trackId: playback.idle ? null : track?.id ?? null,
+    deviceSource: track?.deviceSource, // FLX: cue edits on a stick
     cues, positionSeconds, seek, setLoop: playback.setLoop, playingLoop, beatLoopBeats,
     cuePoint, setCuePoint, readOnly, onError,
   });

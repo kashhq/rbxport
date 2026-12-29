@@ -16,7 +16,7 @@
  */
 import { useCallback } from "react";
 
-import type { Cue } from "@/ipc/types";
+import type { Cue, DeviceTrackSource } from "@/ipc/types"; // FLX: `DeviceTrackSource`
 import { memoryCueAt, memoryCueNumber, memoryLoopAt, nextMemoryCue, previousMemoryCue } from "@/lib/cues";
 import { cueWriteReason, useCueWriter } from "./useCueWriter";
 
@@ -28,6 +28,7 @@ export const MEMORY_CUE_LIMIT = 10;
 export interface MemoryCueDeck {
   /** The loaded track's id, or `null` when the deck is empty. */
   trackId: string | null;
+  deviceSource?: DeviceTrackSource | undefined; // FLX: the stick it was loaded from
   cues: readonly Cue[];
   /** The playhead, in seconds, read at the moment a button goes down. */
   positionSeconds: () => number;
@@ -74,9 +75,9 @@ export function useMemoryCues(deck: MemoryCueDeck): MemoryCueActions {
   const {
     trackId, cues, positionSeconds, seek, setLoop, playingLoop, beatLoopBeats, cuePoint, setCuePoint, readOnly, onError,
   } = deck;
-  const editReason = cueWriteReason(trackId, readOnly);
+  const editReason = cueWriteReason(trackId, readOnly, deck.deviceSource); // FLX: `deviceSource`
   const canEdit = editReason === undefined;
-  const write = useCueWriter(onError, trackId);
+  const write = useCueWriter(onError, trackId, deck.deviceSource); // FLX: `deviceSource`
 
   /**
    * MEMORY stores the cue point, never the playhead, playing or paused; with

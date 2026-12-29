@@ -56,3 +56,14 @@ export interface PerformLeds {
   a: PerformDeckLeds;
   b: PerformDeckLeds;
 }
+
+/** A cue on a stick, which has no id: slot 0 is a memory cue, 1 to 16 are A to P. */
+export interface StickCue { slot: number; inMs: number; outMs: number | null }
+
+/** `StickCueEdit` in `src-tauri/src/grid/stick_cues.rs`. */
+export type StickCueEdit =
+  | { kind: "add"; cue: StickCue; beatLoop: [number, number] | null }
+  | { kind: "delete"; cues: StickCue[] }
+  | { kind: "slot"; cue: StickCue; to: number }
+  | { kind: "colour"; cue: StickCue; colour: number | null }
+  | { kind: "comment"; cue: StickCue; comment: string };

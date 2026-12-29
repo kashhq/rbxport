@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{path_key, ExportError, Result};
 
+pub mod cue_write; // FLX: cue edits on a stick
 mod duplicates;
 mod migration;
 mod paired;

@@ -46,7 +46,7 @@
  */
 import { useCallback } from "react";
 
-import type { Cue } from "@/ipc/types";
+import type { Cue, DeviceTrackSource } from "@/ipc/types"; // FLX: `DeviceTrackSource`
 import { hotCue } from "@/lib/cues";
 import { foldIntoLoop, nearestBeatMs, quantizedLaunchMs, type BeatGrid } from "@/lib/player";
 import { cueWriteReason, useCueWriter } from "./useCueWriter";
@@ -60,6 +60,7 @@ export interface DeckLoopRange {
 export interface HotCueDeck {
   /** The loaded track's id, or `null` when the deck is empty. */
   trackId: string | null;
+  deviceSource?: DeviceTrackSource | undefined; // FLX: the stick it was loaded from
   cues: readonly Cue[];
   /** The playhead, in seconds, read at the moment a pad goes down. */
   positionSeconds: () => number;
@@ -135,9 +136,9 @@ export function useHotCues(deck: HotCueDeck): HotCueActions {
   const {
     trackId, cues, positionSeconds, seek, play, playing, jumpAt, onLaunch, setLoop, activeLoop, beatLoopBeats, exitLoop, quantiseTo, readOnly, onError,
   } = deck;
-  const editReason = cueWriteReason(trackId, readOnly);
+  const editReason = cueWriteReason(trackId, readOnly, deck.deviceSource); // FLX: `deviceSource`
   const canEdit = editReason === undefined;
-  const write = useCueWriter(onError, trackId);
+  const write = useCueWriter(onError, trackId, deck.deviceSource); // FLX: `deviceSource`
 
   const at = useCallback((letter: string) => hotCue(cues, letter), [cues]);
 
