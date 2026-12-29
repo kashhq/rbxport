@@ -1,0 +1,19 @@
+[package]
+name = "rbl-serato"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Reads a Serato library and the cues and beat grids Serato keeps in audio files."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+lofty = { version = "0.22", default-features = false }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

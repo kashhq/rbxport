@@ -4240,6 +4240,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbl-serato"
+version = "1.14.1"
+dependencies = [
+ "base64 0.22.1",
+ "lofty",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "rbxport"
 version = "1.14.1"
 dependencies = [
@@ -4274,6 +4285,7 @@ dependencies = [
  "rbl-onelibrary",
  "rbl-pdb",
  "rbl-prolink",
+ "rbl-serato",
  "rusqlite",
  "semver",
  "sentry",

@@ -3223,6 +3223,10 @@ pub async fn track_beats(
     track: String,
     device_source: Option<crate::dto::DeviceTrackSourceDto>,
 ) -> AppResult<tauri::ipc::Response> {
+    if let Some(source) = device_source.as_ref().filter(|source| source.format == crate::device_library::serato::FORMAT) { // FLX:
+        let beats = crate::device_library::serato::beats(source.path.clone(), track).await?; // FLX:
+        return Ok(tauri::ipc::Response::new(encode_beat_grid(&beats[..beats.len().min(MAX_BEATS)]))); // FLX:
+    } // FLX:
     let dat = if device_source.is_none() { analysis_dat(&state, &track)? } else { None };
     blocking("track_beats", move || {
         let _lease = device_source.as_ref().map(|source| rbl_core::durable::read_lease(std::path::Path::new(&source.path))).transpose().map_err(|e| AppError::internal(e.to_string()))?;
@@ -3342,6 +3346,7 @@ pub async fn deck_load<R: tauri::Runtime>(
     let dat = analysis_dat(&state, &track)?;
     let grid = blocking("deck_load_grid", move || Ok(dat.map(|dat| read_beat_grid(&dat)).unwrap_or_default()))
     .await?;
+    let grid = crate::device_library::serato::loaded(&app, &state, &player, &track, grid).await; // FLX: its grid and waveform
     // A newer track may have been selected while its predecessor's analysis
     // file was being read. Never put the older grid on the newer audio.
     if player.loaded_tracks.lock().get(&which) == Some(&track) {
