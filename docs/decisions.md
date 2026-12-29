@@ -168,3 +168,13 @@ the knob fades one in; at centre the input is returned to the bit. A child
 module of `mixer`, so it shares upstream's private `flush`.
 Consequence: a small cost while the knob is at rest (`examples/stripcost.rs`).
 Corners, resonance and detent are [ASSUME], to be tuned by ear.
+
+## 2026-12-28 — Stay on Tauri; egui only as a second window, if ever
+
+Why: the owner asked about egui, which ArtCraft uses for a second app beside
+its Tauri one. Swapping would rewrite the whole React UI, hot cue, beat jump,
+quantize and sync logic included, and end upstream's UI syncs. Jog, faders,
+EQ and FILTER already bypass the webview, so little would feel faster.
+Decision: keep Tauri. If the webview ever holds playing back, first move the
+button logic into Rust, then add a native performance window on `rbl-deck`.
+Consequence: pads, PLAY and loop buttons keep a webview hop.
