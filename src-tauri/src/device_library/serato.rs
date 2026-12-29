@@ -15,10 +15,12 @@ use rbl_index::device::{DeviceRow, DeviceView};
 use rbl_serato::library::{self, Library, Track};
 use tauri::State;
 
+use super::import_retry::Receipt;
 use super::{
-    check_import_volume, connected, id_from, plan_import, plainly_under, DeviceLibraryDto, DeviceNodeDto, ImportPlan, MissingFile,
-    PlanEntry, PreparedDeviceAnalysis, StickTracks,
+    apply_stick_analysis_batch, check_import_volume, connected, id_from, plan_import, plainly_under, DeviceAnalysisRecovery, DeviceLibraryDto,
+    DeviceNodeDto, ImportPlan, PlanEntry, PreparedDeviceAnalysis, StickTracks,
 };
+use crate::analysis::AnalysisResultDto;
 use crate::commands::blocking;
 use crate::dto::{CueDto, ViewHandleDto, ViewSpecDto};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -190,8 +192,15 @@ fn pads(cues: &[&rbl_serato::tags::Cue]) -> Vec<u8> {
     })).collect()
 }
 
+/// The cues and loops there is a pad for: Serato has eight of each. A damaged
+/// tag can number two alike, and only the first is kept.
+fn usable(tags: &rbl_serato::tags::Tags) -> Vec<&rbl_serato::tags::Cue> {
+    let mut seen = HashSet::new();
+    tags.cues.iter().filter(|cue| cue.index < 8 && seen.insert((cue.index, cue.end_ms.is_some()))).collect()
+}
+
 fn cues_of(tags: &rbl_serato::tags::Tags) -> Vec<CueDto> {
-    let cues: Vec<_> = tags.cues.iter().filter(|cue| cue.index < 8).collect();
+    let cues = usable(tags);
     cues.iter().zip(pads(&cues)).map(|(cue, pad)| {
         let [r, g, b] = cue.rgb;
         CueDto {
@@ -380,7 +389,7 @@ const TEMPO_SECS: f64 = 30.0 * 60.0;
 /// The analysis an imported track gets: Serato's cues and grid from the
 /// copy's own tags, and waveforms drawn from its audio, in the files
 /// rekordbox would have written. The copy was checked against the stick's file.
-pub(super) fn prepare_analysis(content: &str, copy: &Path, stick: &MissingFile) -> AppResult<PreparedDeviceAnalysis> {
+pub(super) fn prepare_analysis(content: &str, copy: &Path, bpm_x100: u32, key: &str) -> AppResult<PreparedDeviceAnalysis> {
     let undecodable = |error: rbl_audio::AudioError| AppError::new(ErrorKind::Malformed, "That file could not be decoded.").with_detail(error.to_string());
     let tags = rbl_serato::tags::read(copy)
         .map_err(|error| AppError::new(ErrorKind::Malformed, "The track's Serato tags could not be read.").with_detail(error.to_string()))?;
@@ -407,8 +416,8 @@ pub(super) fn prepare_analysis(content: &str, copy: &Path, stick: &MissingFile) 
     Ok(PreparedDeviceAnalysis {
         content: content.into(),
         // The grid's tempo, which is what the deck plays by.
-        bpm: beats.first().map_or(stick.bpm_x100, |beat| u32::from(beat.tempo_x100)),
-        key: stick.key.clone(),
+        bpm: beats.first().map_or(bpm_x100, |beat| u32::from(beat.tempo_x100)),
+        key: key.to_owned(),
         files: vec![("DAT", files.dat), ("EXT", files.ext), ("2EX", files.two_ex)],
         cues: cue_entries(&tags),
         source: Vec::new(),
@@ -416,9 +425,63 @@ pub(super) fn prepare_analysis(content: &str, copy: &Path, stick: &MissingFile) 
     })
 }
 
+/// Finishes an import that stopped between adding `track` and saving what
+/// Serato knew of it, before anything else is analysed over it. The copy holds
+/// all of it, so the stick is not needed. `None` when nothing is owed, or the
+/// track or its file changed since.
+pub(crate) fn finish_import(state: &AppState, track: &str, copy: &Path, started: std::time::Instant) -> AppResult<Option<AnalysisResultDto>> {
+    let location = state.location()?;
+    let receipt = match Receipt::load(state.backup_dir(), &location.master_db, track) {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(%track, %error, "a device import's receipt could not be read");
+            return Ok(None);
+        }
+    };
+    // The file against itself: this reads its digest and what it is on disk.
+    let Ok(Some((_, verified))) = rbl_export::device_import::Copies::existing_copy_verified(copy, copy) else { return Ok(None) };
+    let Some((bpm_x100, key)) = receipt.owed_by_serato_copy(copy, &verified) else { return Ok(None) };
+    if !state.read_db(|db| receipt.still_fresh(db.connection(), &location.master_db, track)).map_err(crate::commands::write_error)? { return Ok(None); }
+    let mut item = prepare_analysis(track, copy, bpm_x100, key)?;
+    let beats = rbl_anlz::parse(&item.files[0].1).ok().and_then(|dat| dat.beat_grid().map(|grid| grid.len())).unwrap_or(0);
+    item.recovery = Some(DeviceAnalysisRecovery { receipt, copy: copy.to_path_buf(), verified });
+    let mut counts = (0, 0);
+    apply_stick_analysis_batch(state, Path::new(""), None, vec![item], &mut counts);
+    match counts {
+        (1, _) => {}
+        (_, 0) => return Ok(None),
+        _ => return Err(AppError::new(ErrorKind::Internal, "The track's Serato cues and grid could not be saved.")),
+    }
+    let (bpm_x100, key, analysed, analysis_path, duration_sec) = state.read_db(|db| Ok(db.connection().query_row(
+        "SELECT COALESCE(c.BPM, 0), COALESCE(k.ScaleName, ''), COALESCE(c.Analysed, 0), COALESCE(c.AnalysisDataPath, ''), COALESCE(c.Length, 0)
+         FROM djmdContent c LEFT JOIN djmdKey k ON k.ID = c.KeyID WHERE c.ID = ?1",
+        [track],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?, row.get(4)?)),
+    )?)).map_err(crate::commands::write_error)?;
+    if let Ok(dat) = rbl_anlz::resolve(&location.share_root, &analysis_path) { state.note_analysis(track, &analysis_path, &dat); }
+    tracing::info!(%track, beats, "finished an interrupted Serato import");
+    Ok(Some(AnalysisResultDto {
+        analysis_artifacts: std::collections::BTreeMap::new(),
+        completed_stages: Vec::new(),
+        track_id: track.to_owned(),
+        analysed,
+        bpm_x100,
+        key,
+        beats: count(beats),
+        peak: 0.0,
+        duration_sec,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        analysis_path,
+        // Tells the decks to fetch the cues again: the track has new ones.
+        added_first_beat_cue: true,
+        detected_key: None,
+    }))
+}
+
 /// Serato's cues and loops as rekordbox's, on the pads [`pads`] gives them.
 fn cue_entries(tags: &rbl_serato::tags::Tags) -> Vec<rbl_anlz::CueEntry> {
-    let cues: Vec<_> = tags.cues.iter().filter(|cue| cue.index < 8).collect();
+    let cues = usable(tags);
     cues.iter().zip(pads(&cues)).map(|(cue, pad)| rbl_anlz::CueEntry {
         hot_cue: u32::from(pad) + 1,
         active_loop: false,

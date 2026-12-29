@@ -1172,7 +1172,7 @@ fn prepare_stick_analysis(
     copy: &Path,
     stick: &MissingFile,
 ) -> AppResult<PreparedDeviceAnalysis> {
-    if stick.format == serato::FORMAT { return serato::prepare_analysis(content, copy, stick); } // FLX: from the copy's own tags
+    if stick.format == serato::FORMAT { return serato::prepare_analysis(content, copy, stick.bpm_x100, &stick.key); } // FLX: from the copy's own tags
     let mut source = Vec::new();
     let mut read = |relative: &Path| -> AppResult<Option<rbl_anlz::Anlz>> {
         let Some(at) = import_analysis_path(mount, relative)? else {
@@ -1566,7 +1566,7 @@ fn carry_imported_analysis(
                 }
                 bytes = bytes.saturating_add(size);
                 batch.push(item);
-                if batch.len() >= DEVICE_IMPORT_BATCH_TRACKS || bytes >= DEVICE_IMPORT_BATCH_BYTES {
+                if stick.format == serato::FORMAT || batch.len() >= DEVICE_IMPORT_BATCH_TRACKS || bytes >= DEVICE_IMPORT_BATCH_BYTES { // FLX: `serato` decodes each file, so each is saved at once
                     apply_stick_analysis_batch(
                         state,
                         mount,

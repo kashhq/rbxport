@@ -70,7 +70,9 @@ impl Tags {
     pub fn beats(&self) -> Vec<Beat> {
         /// For a file that does not say how long it is.
         const UNKNOWN_LENGTH_MS: u32 = 30 * 60 * 1000;
-        let end = f64::from(if self.duration_ms == 0 { UNKNOWN_LENGTH_MS } else { self.duration_ms });
+        /// Bounds the list for a damaged file that claims to last for weeks.
+        const LONGEST_MS: u32 = 24 * 60 * 60 * 1000;
+        let end = f64::from(if self.duration_ms == 0 { UNKNOWN_LENGTH_MS } else { self.duration_ms.min(LONGEST_MS) });
         let mut beats = Vec::new();
         let mut push = |ms: f64, number: usize, bpm: f64| {
             if (0.0..=end).contains(&ms) {

@@ -250,6 +250,7 @@ Why: a later import matches a track and does not update it, so cues and grid
 have to come the first time, also after a quit halfway.
 Decision: `serato::read_plan` gives a crate to upstream's `plan_import`;
 `serato::prepare_analysis` authors the DAT, EXT and 2EX files from the copy.
-The retry receipt leaves those files out: the audio digest covers the tags, and
-our waveforms may differ in the next version. Waveforms are written too, because
-a later analysis for a missing one would replace Serato's grid.
+The retry receipt goes by the audio digest, which covers the tags; our files may
+differ in the next version, and Serato's numbering moves. An analysis of a track
+with a receipt finishes the import first, or our grid would end its claim.
+Consequence: waveforms are written too; a later analysis would replace the grid.

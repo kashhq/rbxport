@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{MissingFile, PreparedDeviceAnalysis};
 
+#[path = "device_library/serato_receipt.rs"] mod serato_receipt; // FLX:
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Source {
     format: String,
@@ -121,7 +123,7 @@ impl Receipt {
     }
 
     pub(super) fn is_source(&self, copy: &Path, source: &Source) -> bool {
-        self.copy == copy && self.source == *source
+        self.copy == copy && (self.source == *source || self.source.same_serato(source)) // FLX: `same_serato`
     }
 
     pub(super) fn still_fresh(&self, conn: &Connection, library: &Path, content: &str) -> rbl_db::Result<bool> {

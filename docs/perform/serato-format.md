@@ -42,6 +42,11 @@ new track then gets comes from the copy's own tags and audio:
 - rekordbox waveforms drawn from the audio; the key, when the collection has
   one of that name.
 
+If the app stops before a new track has these, importing the crate again or
+analysing the track (loading it on a deck does) finishes it from the copy.
+A crate that lists a file no longer on the stick is not imported, as upstream
+does with a rekordbox playlist; the error names the file.
+
 A track already imported is matched and left alone, as with a rekordbox stick.
 A song the collection has at another path is copied again: Serato's files do
 not say which collection track it is.

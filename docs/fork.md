@@ -22,7 +22,7 @@ need no marker; their paths are listed below.
 | --- | --- |
 | `crates/rbl-controller/` | Tauri-free controller logic: MIDI bytes ⇄ typed events, LED model, per-controller maps (FLX4 first). |
 | `crates/rbl-serato/` | Reads a Serato library and its tags. Tauri-free, read-only. |
-| `src-tauri/src/device_library/serato.rs`, `src-tauri/src/device_library/serato_tests.rs` | Serato in the Devices tree: rows, cues, grid and an in-memory waveform. |
+| `src-tauri/src/device_library/serato.rs`, `src-tauri/src/device_library/serato_receipt.rs`, `src-tauri/src/device_library/serato_tests.rs` | Serato in the Devices tree: rows, cues, grid, an in-memory waveform, and import. |
 | `src-tauri/src/perform/` | The app side: device discovery and hot-plug, the MIDI thread, the fast path into `rbl-deck`, the slow path (events to the UI), LED feedback. |
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
 | `e2e/perform-mode.spec.ts` | LIBRARY / PERFORM in a real browser. |
@@ -111,13 +111,15 @@ marked. Add to this list in the same change as the edit.
   limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
 - Serato sticks (`docs/perform/serato-format.md`), under the format name
   `serato`, which upstream's `format_from` refuses, so every stick edit does:
-  - `src-tauri/src/device_library.rs` (7): `mod serato`; `device_libraries`
+  - `src-tauri/src/device_library.rs` (8): `mod serato`; `device_libraries`
     adds the Serato library; `open_view`, `device_track_cues`, `read_plan`,
     `prepare_stick_analysis` and `device_analysis_proofs` branch on the format
-    first. A new upstream reader needs the same branch.
-  - `src-tauri/src/device_import_retry.rs` (1): a Serato import's receipt
-    leaves out the analysis files, which we make.
-  - `src-tauri/src/analysis.rs` (1): `rekordbox_waves` is `pub(crate)`.
+    first, and each Serato track is saved at once. A new upstream reader needs
+    the same branch.
+  - `src-tauri/src/device_import_retry.rs` (3): a Serato import's receipt
+    leaves out the analysis files, which we make, and goes by the audio.
+  - `src-tauri/src/analysis.rs` (2): `rekordbox_waves` is `pub(crate)`; an
+    analysis first finishes an interrupted Serato import.
   - `src-tauri/src/commands.rs` (5): `track_beats` branches on the format, and
     `deck_load` calls `serato::loaded` for the metronome grid and waveform.
   - `src-tauri/Cargo.toml` (1): the `rbl-serato` dependency.

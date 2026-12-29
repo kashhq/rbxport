@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::super::MissingFile;
 use super::*;
 
 fn record(tag: &str, data: &[u8]) -> Vec<u8> {
@@ -285,6 +286,79 @@ fn a_second_import_finishes_the_analysis_and_keeps_what_was_edited_since() {
     assert_eq!(import.cues(track), edited);
 }
 
+/// Runs as an analysis does, on a deck load or from the menu.
+fn finish(state: &AppState, (content, copy): &(String, PathBuf)) -> Option<AnalysisResultDto> {
+    finish_import(state, content, copy, std::time::Instant::now()).unwrap()
+}
+
+#[test]
+fn analysing_a_half_imported_track_finishes_its_import_without_the_stick() {
+    let import = Import::new();
+    let state = import.state();
+    let copied = import.copy(&state);
+    let gridded = copied.1.added.iter().find(|(_, copy)| copy.ends_with("a.wav")).unwrap();
+    std::fs::remove_dir_all(import.stick.path().join("Music")).unwrap();
+    let done = finish(&state, gridded).unwrap();
+    assert_eq!((done.bpm_x100, done.key.as_str(), i64::from(done.analysed), done.beats, done.added_first_beat_cue), (12_000, "Fm", rbl_db::write::ANALYSED_FULL, 13, true));
+    assert_eq!(import.cues(&gridded.0).len(), 3);
+    // Only once: from here an analysis is an ordinary one.
+    assert!(finish(&state, gridded).is_none());
+}
+
+/// Through the command a deck load sends, in an app opened after the quit.
+#[test]
+fn the_analyse_command_finishes_an_interrupted_import_first() {
+    use tauri::Manager;
+    let import = Import::new();
+    let copied = import.copy(&import.state());
+    let gridded = &copied.1.added.iter().find(|(_, copy)| copy.ends_with("a.wav")).unwrap().0;
+    let app = tauri::test::mock_app();
+    app.manage(Arc::new(import.state()));
+    app.manage(Arc::new(crate::grid::GridEditor::at(&import.dir.path().join("grids"))));
+    let analyse = || tauri::async_runtime::block_on(crate::analysis::analyse_track(
+        app.handle().clone(), app.state(), app.state(), gridded.clone(), None, None, None, None, None,
+    )).unwrap();
+    assert_eq!(analyse().bpm_x100, 12_000);
+    assert_eq!(import.cues(gridded).len(), 3);
+    // Asked for again, the user gets our own analysis, and keeps the cues.
+    assert!(analyse().peak > 0.0);
+    assert_eq!(import.cues(gridded).len(), 3);
+}
+
+#[test]
+fn a_half_imported_track_changed_since_gets_an_ordinary_analysis() {
+    let import = Import::new();
+    let state = import.state();
+    let copied = import.copy(&state);
+    let [retagged, edited] = &copied.1.added[..] else { panic!("two tracks") };
+    tagged_wav(&retagged.1, 7, true);
+    rbl_db::Library::open(import.location.clone(), rbl_db::OpenMode::ReadWrite).unwrap().connection()
+        .execute("UPDATE djmdContent SET BPM = 11100 WHERE ID = ?1", [&edited.0]).unwrap();
+    for track in [retagged, edited] {
+        assert!(finish(&state, track).is_none());
+        assert_eq!(import.cues(&track.0), []);
+    }
+}
+
+#[test]
+fn a_retry_works_after_serato_renumbered_its_tracks() {
+    let import = Import::new();
+    let state = import.state();
+    import.copy(&state);
+    let database = import.stick.path().join("_Serato_/database V2");
+    let first = record("otrk", &record("pfil", &utf16("Music/new.wav")));
+    std::fs::write(&database, [first, std::fs::read(&database).unwrap()].concat()).unwrap();
+    let second = import.copy(&state);
+    assert_eq!(import.carry(&state, &second), (2, 0));
+}
+
+#[test]
+fn two_cues_with_one_number_take_one_pad() {
+    let cue = |start_ms| rbl_serato::tags::Cue { index: 0, start_ms, end_ms: None, rgb: [0; 3], name: String::new() };
+    let tags = rbl_serato::tags::Tags { cues: vec![cue(100), cue(200)], ..Default::default() };
+    assert_eq!(cue_entries(&tags).iter().map(|c| (c.hot_cue, c.time_ms)).collect::<Vec<_>>(), [(1, 100)]);
+}
+
 #[test]
 fn a_crate_folder_or_a_missing_crate_is_not_imported() {
     let import = Import::new();
@@ -304,18 +378,15 @@ fn colours_become_the_nearest_a_player_shows_and_never_none() {
 /// They are only read.
 #[test]
 #[ignore = "needs files tagged by Serato"]
+#[allow(clippy::print_stdout, reason = "run by hand, for its timings")]
 fn real_files_get_their_analysis() {
     let list = std::fs::read_to_string(std::env::var("SERATO_FILES").unwrap()).unwrap();
     let files: Vec<&str> = list.lines().step_by(25).collect();
-    assert!(!files.is_empty());
+    assert_ne!(files.len(), 0);
     for file in files {
         let file = Path::new(file);
-        let stick = MissingFile {
-            source: file.into(), device_id: 1, device_path: String::new(), format: FORMAT, verified_copy: None, name: String::new(),
-            artist: String::new(), album: String::new(), bytes: 0, bpm_x100: 0, key: String::new(), analysis: String::new(),
-        };
         let started = std::time::Instant::now();
-        let made = prepare_analysis("1", file, &stick).unwrap();
+        let made = prepare_analysis("1", file, 0, "").unwrap();
         let tags = rbl_serato::tags::read(file).unwrap();
         let dat = rbl_anlz::parse(&made.files[0].1).unwrap();
         let grid = dat.beat_grid().unwrap();
