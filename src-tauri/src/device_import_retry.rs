@@ -32,7 +32,7 @@ impl Source {
             return Err(io::Error::other("the copied audio changed during import"));
         }
         let mut bundle = blake3::Hasher::new();
-        for (extension, bytes) in &analysis.files {
+        for (extension, bytes) in analysis.files.iter().filter(|_| stick.format != super::serato::FORMAT) { // FLX: ours are made from the audio, which `audio` covers
             bundle.update(extension.as_bytes());
             bundle.update(&(bytes.len() as u64).to_le_bytes());
             bundle.update(bytes);

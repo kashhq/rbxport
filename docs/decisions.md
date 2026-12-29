@@ -243,3 +243,13 @@ not 4.x's SQLite. Import is a separate change that must bring cues and grid:
 an imported track is matched, not updated, by a later import.
 Consequence: a new upstream command that reads a stick needs a `serato` branch;
 one that writes needs nothing. Waveforms live in memory, only while loaded.
+
+## 2026-12-28 — A Serato import goes through upstream's import, analysis made here
+
+Why: a later import matches a track and does not update it, so cues and grid
+have to come the first time, also after a quit halfway.
+Decision: `serato::read_plan` gives a crate to upstream's `plan_import`;
+`serato::prepare_analysis` authors the DAT, EXT and 2EX files from the copy.
+The retry receipt leaves those files out: the audio digest covers the tags, and
+our waveforms may differ in the next version. Waveforms are written too, because
+a later analysis for a missing one would replace Serato's grid.

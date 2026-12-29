@@ -111,9 +111,13 @@ marked. Add to this list in the same change as the edit.
   limit for performance mode (2.2 KB today). `perf-budgets.json` stays theirs.
 - Serato sticks (`docs/perform/serato-format.md`), under the format name
   `serato`, which upstream's `format_from` refuses, so every stick edit does:
-  - `src-tauri/src/device_library.rs` (5): `mod serato`; `device_libraries`
-    adds the Serato library; `open_view`, `device_track_cues` and `read_plan`
-    branch on the format first. A new upstream reader needs the same branch.
+  - `src-tauri/src/device_library.rs` (7): `mod serato`; `device_libraries`
+    adds the Serato library; `open_view`, `device_track_cues`, `read_plan`,
+    `prepare_stick_analysis` and `device_analysis_proofs` branch on the format
+    first. A new upstream reader needs the same branch.
+  - `src-tauri/src/device_import_retry.rs` (1): a Serato import's receipt
+    leaves out the analysis files, which we make.
+  - `src-tauri/src/analysis.rs` (1): `rekordbox_waves` is `pub(crate)`.
   - `src-tauri/src/commands.rs` (5): `track_beats` branches on the format, and
     `deck_load` calls `serato::loaded` for the metronome grid and waveform.
   - `src-tauri/Cargo.toml` (1): the `rbl-serato` dependency.

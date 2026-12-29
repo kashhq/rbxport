@@ -504,7 +504,7 @@ fn analyse_file_with(
 }
 
 /// The analyser's waveforms as the file author takes them: the same payloads.
-fn rekordbox_waves(waves: rbl_analysis::wave_creator::Waves) -> rbl_anlz::RekordboxWaves {
+pub(crate) fn rekordbox_waves(waves: rbl_analysis::wave_creator::Waves) -> rbl_anlz::RekordboxWaves { // FLX: `pub(crate)`
     rbl_anlz::RekordboxWaves {
         pwav: waves.pwav,
         pwv2: waves.pwv2,

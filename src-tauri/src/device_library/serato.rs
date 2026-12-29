@@ -1,7 +1,8 @@
-//! A Serato library on a stick, in the Devices tree: browsed and played, never
-//! written. Its rows go through the same device view as a rekordbox library's,
-//! under a format name [`super::format_from`] refuses, so every command that
-//! edits a stick refuses a Serato one without a check of its own.
+//! A Serato library on a stick, in the Devices tree: browsed, played and
+//! imported from, never written. Its rows go through the same device view as a
+//! rekordbox library's, under a format name [`super::format_from`] refuses, so
+//! every command that edits a stick refuses a Serato one without a check of
+//! its own.
 //!
 //! Formats: `docs/perform/serato-format.md`.
 
@@ -9,11 +10,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rbl_export::device_library::{self as device, Format};
 use rbl_index::device::{DeviceRow, DeviceView};
 use rbl_serato::library::{self, Library, Track};
 use tauri::State;
 
-use super::{connected, id_from, plainly_under, DeviceLibraryDto, DeviceNodeDto};
+use super::{
+    check_import_volume, connected, id_from, plan_import, plainly_under, DeviceLibraryDto, DeviceNodeDto, ImportPlan, MissingFile,
+    PlanEntry, PreparedDeviceAnalysis, StickTracks,
+};
 use crate::commands::blocking;
 use crate::dto::{CueDto, ViewHandleDto, ViewSpecDto};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -32,12 +37,6 @@ static DRAWN: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new
 
 fn unreadable(error: &rbl_serato::Error) -> AppError {
     AppError::new(ErrorKind::Internal, "The Serato library could not be read.").with_detail(error.to_string())
-}
-
-/// Import has to bring the cues and the grid: a track imported without them is
-/// matched, not updated, by a later import.
-pub(super) fn import_refusal() -> AppError {
-    AppError::new(ErrorKind::Malformed, "Importing from a Serato library is not available yet.")
 }
 
 /// `found` with the stick's Serato library after it. A Serato library that
@@ -309,6 +308,139 @@ fn waveform(file: &Path, progress: impl Fn(rbl_analysis::waveform::Waveform) -> 
         }
     }
     Ok(Some(builder.snapshot(builder.samples())))
+}
+
+/// What Import Playlist does with a crate: upstream's plan for a stick's
+/// playlist, over the crate's tracks. Its missing files carry [`FORMAT`], so
+/// their analysis comes from [`prepare_analysis`].
+pub(super) fn read_plan(state: &AppState, mount: &Path, crate_id: u32) -> AppResult<ImportPlan> {
+    let owner = Arc::new(rbl_core::durable::VolumeIdentity::capture(mount).map_err(|error| {
+        AppError::new(ErrorKind::NotFound, "That device is no longer connected.").with_detail(error.to_string())
+    })?);
+    let serato = library::read(mount).map_err(|e| unreadable(&e))?.unwrap_or_default();
+    check_import_volume(&owner, mount)?;
+    let gone = || AppError::new(ErrorKind::NotFound, "That playlist is no longer on the device.");
+    let listed = serato.crates.iter().find(|c| c.id == crate_id).ok_or_else(gone)?;
+    // Shown as a folder, and upstream refuses a rekordbox one.
+    if listed.tracks.is_empty() && serato.crates.iter().any(|c| c.parent == listed.id) { return Err(gone()); }
+    let ids: HashMap<&str, u32> = serato.tracks.iter().map(|t| t.path.as_str()).zip(1..).collect();
+    let node = device::Node {
+        id: listed.id,
+        parent: listed.parent,
+        name: listed.name.clone(),
+        folder: false,
+        sequence: 0,
+        tracks: listed.tracks.iter().filter_map(|path| ids.get(path.as_str()).copied()).collect(),
+    };
+    let tracks = (1_u32..).zip(&serato.tracks).map(|(id, track)| device::Track {
+        id,
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        genre: track.genre.clone(),
+        label: track.label.clone(),
+        key: track.key.clone(),
+        comment: track.comment.clone(),
+        date_added: String::new(),
+        bpm_x100: track.bpm_x100,
+        duration_sec: track.duration_sec,
+        rating: 0,
+        color: 0,
+        path: format!("/{}", track.path),
+        analysis_path: String::new(),
+        artwork_path: String::new(),
+        master_db_id: 0,
+        master_content_id: 0,
+    }).collect();
+    let stick = StickTracks {
+        mount: mount.to_path_buf(),
+        owner,
+        // Only names the missing files, which are renamed below.
+        format: Format::DeviceLibrary,
+        library: device::Library { format: Format::DeviceLibrary, nodes: Vec::new(), tracks },
+        masters_by_path: HashMap::new(),
+    };
+    let mut plan = state.read_db(|db| plan_import(db, &stick, &node)).map_err(crate::commands::write_error)?;
+    for entry in &mut plan.entries {
+        if let PlanEntry::Missing(file) = entry { file.format = FORMAT; }
+    }
+    Ok(plan)
+}
+
+/// What stands for a track's analysis in its import receipt: nothing. The
+/// receipt's digest of the copied file covers the tags, and the files
+/// [`prepare_analysis`] makes would differ in the next version of the app.
+pub(super) fn no_analysis() -> PreparedDeviceAnalysis {
+    PreparedDeviceAnalysis { content: String::new(), bpm: 0, key: String::new(), files: Vec::new(), cues: Vec::new(), source: Vec::new(), recovery: None }
+}
+
+/// How much of a track without a Serato grid is listened to for one.
+const TEMPO_SECS: f64 = 30.0 * 60.0;
+
+/// The analysis an imported track gets: Serato's cues and grid from the
+/// copy's own tags, and waveforms drawn from its audio, in the files
+/// rekordbox would have written. The copy was checked against the stick's file.
+pub(super) fn prepare_analysis(content: &str, copy: &Path, stick: &MissingFile) -> AppResult<PreparedDeviceAnalysis> {
+    let undecodable = |error: rbl_audio::AudioError| AppError::new(ErrorKind::Malformed, "That file could not be decoded.").with_detail(error.to_string());
+    let tags = rbl_serato::tags::read(copy)
+        .map_err(|error| AppError::new(ErrorKind::Malformed, "The track's Serato tags could not be read.").with_detail(error.to_string()))?;
+    let mut beats: Vec<rbl_anlz::Beat> = tags.beats().iter()
+        .map(|beat| rbl_anlz::Beat { beat_number: u16::from(beat.number), tempo_x100: beat.bpm_x100, time_ms: beat.ms })
+        .collect();
+    if beats.is_empty() {
+        // Marked analysed without a grid, the track would never be given one.
+        let audio = rbl_audio::decode_mono(copy, Some(TEMPO_SECS)).map_err(undecodable)?;
+        beats = rbl_analysis::analyse_with(&audio.samples, audio.sample_rate, rbl_analysis::AnalysisOptions::default()).tempo.beats.iter()
+            .map(|beat| rbl_anlz::Beat { beat_number: beat.beat_number, tempo_x100: beat.tempo_x100, time_ms: beat.time_ms })
+            .collect();
+    }
+    let mut stream = rbl_audio::MonoStream::open(copy).map_err(undecodable)?;
+    let mut waves = rbl_analysis::wave_creator::WaveCreator::new(stream.sample_rate());
+    while let Some((_, frames)) = stream.next_frames() { waves.push(frames); }
+    let files = rbl_anlz::encode::author_with_rekordbox_waves_and_pvbr(
+        &rbl_anlz::share_tree_ppth(&copy.to_string_lossy()),
+        &beats,
+        &crate::analysis::rekordbox_waves(waves.finish()),
+        rbl_anlz::Existing::default(),
+        rbl_anlz::pvbr::from_path(copy).as_ref(),
+    );
+    Ok(PreparedDeviceAnalysis {
+        content: content.into(),
+        // The grid's tempo, which is what the deck plays by.
+        bpm: beats.first().map_or(stick.bpm_x100, |beat| u32::from(beat.tempo_x100)),
+        key: stick.key.clone(),
+        files: vec![("DAT", files.dat), ("EXT", files.ext), ("2EX", files.two_ex)],
+        cues: cue_entries(&tags),
+        source: Vec::new(),
+        recovery: None,
+    })
+}
+
+/// Serato's cues and loops as rekordbox's, on the pads [`pads`] gives them.
+fn cue_entries(tags: &rbl_serato::tags::Tags) -> Vec<rbl_anlz::CueEntry> {
+    let cues: Vec<_> = tags.cues.iter().filter(|cue| cue.index < 8).collect();
+    cues.iter().zip(pads(&cues)).map(|(cue, pad)| rbl_anlz::CueEntry {
+        hot_cue: u32::from(pad) + 1,
+        active_loop: false,
+        kind: if cue.end_ms.is_some() { 2 } else { 1 },
+        time_ms: cue.start_ms,
+        loop_time_ms: cue.end_ms.unwrap_or(0),
+        color_id: 0,
+        comment: Some(cue.name.clone()).filter(|name| !name.is_empty()),
+        color_code: Some(nearest_colour(cue.rgb)),
+        rgb: None,
+    }).collect()
+}
+
+/// The rekordbox hot cue colour nearest a Serato one, by the palette players
+/// are sent: both are saturated, where the one on screen is softened. Black
+/// (0 and 63) is left out: it would read as no colour.
+fn nearest_colour(rgb: [u8; 3]) -> u8 {
+    let distance = |other: [u8; 3]| rgb.iter().zip(other).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
+    rbl_anlz::MEASURED_CUE_COLOURS.iter()
+        .filter(|(index, _)| !matches!(index, 0 | 63))
+        .min_by_key(|(_, colour)| distance(*colour))
+        .map_or(0, |(index, _)| *index)
 }
 
 #[cfg(test)]

@@ -123,3 +123,207 @@ fn loops_go_to_pads_that_can_be_pressed() {
     let full: Vec<_> = (0..8).map(|n| cue(n, None)).chain([cue(2, Some(900))]).collect();
     assert_eq!(letters(full), "ABCDEFGHK");
 }
+
+/// An ID3 tag holding what Serato writes: a cue on 1 and one on 3, a loop on
+/// 1, and with `grid` a 120 BPM grid from half a second in.
+fn serato_id3(grid: bool) -> Vec<u8> {
+    use base64::Engine;
+    let entry = |kind: &str, data: &[u8]| [kind.as_bytes(), &[0], &u32::try_from(data.len()).unwrap().to_be_bytes(), data].concat();
+    let cue = |index: u8, ms: u32, name: &str| entry("CUE", &[&[0, index][..], &ms.to_be_bytes(), &[0, 0xCC, 0, 0, 0, 0], name.as_bytes(), &[0]].concat());
+    let held = entry("LOOP", &[&[0, 0][..], &1_000_u32.to_be_bytes(), &3_000_u32.to_be_bytes(), &[0xFF; 4], &[0, 0x27, 0xAA, 0xE1, 0, 0, 0]].concat());
+    let plain = [&[1, 1][..], &cue(0, 500, "Drop"), &cue(2, 2_500, ""), &held, &[0]].concat();
+    let markers = [&[1, 1][..], base64::engine::general_purpose::STANDARD_NO_PAD.encode(plain).as_bytes(), &[0]].concat();
+    let beatgrid = [&[1, 0, 0, 0, 0, 1][..], &0.5_f32.to_be_bytes(), &120.0_f32.to_be_bytes(), &[0]].concat();
+    let geob = |name: &str, content: &[u8]| {
+        let body = [&b"\0application/octet-stream\0\0"[..], name.as_bytes(), &[0], content].concat();
+        [&b"GEOB"[..], &u32::try_from(body.len()).unwrap().to_be_bytes(), &[0, 0], &body].concat()
+    };
+    let mut frames = geob("Serato Markers2", &markers);
+    if grid { frames.extend(geob("Serato BeatGrid", &beatgrid)); }
+    let size = u32::try_from(frames.len()).unwrap();
+    let synchsafe = [21, 14, 7, 0].map(|shift| u8::try_from(size >> shift & 0x7F).unwrap());
+    [&b"ID3\x03\0\0"[..], &synchsafe, &frames].concat()
+}
+
+/// A tagged WAV of `secs` seconds.
+fn tagged_wav(path: &Path, secs: u32, grid: bool) {
+    wav(path, secs);
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut tag = serato_id3(grid);
+    if tag.len() % 2 == 1 { tag.push(0); }
+    bytes.extend([&b"id3 "[..], &u32::try_from(tag.len()).unwrap().to_le_bytes(), &tag].concat());
+    let size = u32::try_from(bytes.len() - 8).unwrap();
+    bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A collection with the key Fm, and a stick whose crate `Friday` lists one
+/// WAV Serato gridded and one it did not.
+struct Import {
+    dir: tempfile::TempDir,
+    stick: tempfile::TempDir,
+    music: tempfile::TempDir,
+    location: rbl_db::LibraryLocation,
+}
+
+impl Import {
+    fn new() -> Self {
+        let (dir, stick, music) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap().connection()
+            .execute("INSERT INTO djmdKey (ID, ScaleName, Seq, created_at, updated_at) VALUES ('12', 'Fm', 7, '2026-01-01', '2026-01-01')", []).unwrap();
+        std::fs::create_dir_all(stick.path().join("_Serato_/Subcrates")).unwrap();
+        std::fs::create_dir(stick.path().join("Music")).unwrap();
+        tagged_wav(&stick.path().join("Music/a.wav"), 6, true);
+        tagged_wav(&stick.path().join("Music/b.wav"), 20, false);
+        let track = |path: &str| record("otrk", &[record("pfil", &utf16(path)), record("tkey", &utf16("Fm")), record("tbpm", &utf16("90.00"))].concat());
+        std::fs::write(stick.path().join("_Serato_/database V2"), [track("Music/a.wav"), track("Music/b.wav")].concat()).unwrap();
+        let listing: Vec<u8> = ["Music/a.wav", "Music/b.wav"].iter().flat_map(|p| record("otrk", &record("ptrk", &utf16(p)))).collect();
+        std::fs::write(stick.path().join("_Serato_/Subcrates/Sets%%Friday.crate"), listing).unwrap();
+        Self { dir, stick, music, location }
+    }
+
+    fn state(&self) -> AppState {
+        let db = self.db();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(self.dir.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, self.location.clone());
+        state
+    }
+
+    fn db(&self) -> rbl_db::Library {
+        rbl_db::Library::open(self.location.clone(), rbl_db::OpenMode::ReadOnly).unwrap()
+    }
+
+    fn crate_id(&self, name: &str) -> u32 {
+        library::read(self.stick.path()).unwrap().unwrap().crates.iter().find(|c| c.name == name).unwrap().id
+    }
+
+    /// The import command's own steps, stopping before the analysis.
+    fn copy(&self, state: &AppState) -> (ImportPlan, rbl_db::write::ImportedPlaylist, Vec<(PathBuf, MissingFile)>) {
+        let plan = read_plan(state, self.stick.path(), self.crate_id("Friday")).unwrap();
+        let destination = rbl_export::device_import::destination(self.music.path());
+        let (entries, _, carried) = super::super::copy_missing(&plan, &plan.copies(), &destination).unwrap();
+        let proofs = super::super::device_analysis_proofs(&plan, &carried);
+        let made = state.write(|w| super::super::write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
+        (plan, made, carried)
+    }
+
+    fn carry(&self, state: &AppState, (plan, made, carried): &(ImportPlan, rbl_db::write::ImportedPlaylist, Vec<(PathBuf, MissingFile)>)) -> (usize, usize) {
+        super::super::carry_imported_analysis(state, self.stick.path(), &made.added, &made.reused, carried, Some(&plan.owner))
+    }
+
+    fn cues(&self, content: &str) -> Vec<(i64, Option<i64>, i64, String)> {
+        let db = self.db();
+        let mut found = db.connection().prepare("SELECT InMsec, OutMsec, Kind, Comment FROM djmdCue WHERE ContentID = ?1 AND rb_local_deleted = 0 ORDER BY Kind").unwrap();
+        found.query_map([content], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    }
+}
+
+/// Every file under `dir` with its bytes.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { found.extend(contents(&path)); } else { found.push((path.clone(), std::fs::read(&path).unwrap())); }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn an_imported_crate_brings_cues_loops_grid_key_and_waveforms() {
+    let import = Import::new();
+    let before = contents(import.stick.path());
+    let state = import.state();
+    let copied = import.copy(&state);
+    assert_eq!((copied.1.name.as_str(), copied.1.tracks, copied.1.added.len()), ("Friday", 2, 2));
+    assert_eq!(import.carry(&state, &copied), (2, 0));
+
+    let content = |name: &str| copied.1.added.iter().find(|(_, copy)| copy.ends_with(name)).unwrap().0.clone();
+    let (gridded, plain) = (content("a.wav"), content("b.wav"));
+    // Kinds 1 to 3 are A to C. The loop on 1 moved to B, the first free pad.
+    let cues = [(500, None, 1, "Drop".to_owned()), (1_000, Some(3_000), 2, String::new()), (2_500, None, 3, String::new())];
+    assert_eq!((import.cues(&gridded), import.cues(&plain)), (cues.to_vec(), cues.to_vec()));
+
+    let db = import.db();
+    let row = |id: &str| -> (u32, String, i64, String) {
+        db.connection().query_row("SELECT BPM, KeyID, Analysed, AnalysisDataPath FROM djmdContent WHERE ID = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+    };
+    let (bpm, key, analysed, path) = row(&gridded);
+    // The grid's tempo, not the 90 the library lists.
+    assert_eq!((bpm, key.as_str(), analysed), (12_000, "12", rbl_db::write::ANALYSED_FULL));
+    let dat = rbl_anlz::resolve(&import.location.share_root, &path).unwrap();
+    let read = |extension: &str| rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, extension)).unwrap();
+    let grid = rbl_anlz::Anlz::read(&dat).unwrap().beat_grid().unwrap();
+    assert_eq!(grid.iter().take(3).map(|b| (b.time_ms, b.beat_number, b.tempo_x100)).collect::<Vec<_>>(), [(0, 4, 12_000), (500, 1, 12_000), (1_000, 2, 12_000)]);
+    for (extension, section) in [("EXT", b"PWV3"), ("EXT", b"PWV5"), ("2EX", b"PWV7")] {
+        assert!(read(extension).section(section).is_some_and(|s| s.payload.len() > 800), "{extension}");
+    }
+    // Nothing on the stick changed, and nothing is left to retry.
+    assert_eq!(contents(import.stick.path()), before);
+    let again = import.copy(&state);
+    assert_eq!((again.1.added.len(), import.carry(&state, &again)), (0, (0, 0)));
+}
+
+#[test]
+fn a_second_import_finishes_the_analysis_and_keeps_what_was_edited_since() {
+    let import = Import::new();
+    let state = import.state();
+    // The app closed after the copies and before their analysis.
+    let first = import.copy(&state);
+    let second = import.copy(&state);
+    assert_eq!((second.1.added.len(), second.1.reused.len()), (0, 2));
+    assert_eq!(import.carry(&state, &second), (2, 0));
+
+    let track = &first.1.added[0].0;
+    rbl_db::Library::open(import.location.clone(), rbl_db::OpenMode::ReadWrite).unwrap().connection()
+        .execute("UPDATE djmdCue SET Comment = 'mine' WHERE ContentID = ?1", [track]).unwrap();
+    let edited = import.cues(track);
+    let third = import.copy(&state);
+    assert_eq!(import.carry(&state, &third), (0, 0));
+    assert_eq!(import.cues(track), edited);
+}
+
+#[test]
+fn a_crate_folder_or_a_missing_crate_is_not_imported() {
+    let import = Import::new();
+    let state = import.state();
+    for id in [import.crate_id("Sets"), 0, 99] { assert!(read_plan(&state, import.stick.path(), id).is_err(), "{id}"); }
+}
+
+#[test]
+fn colours_become_the_nearest_a_player_shows_and_never_none() {
+    for (index, rgb) in rbl_anlz::MEASURED_CUE_COLOURS.iter().filter(|(index, _)| !matches!(index, 0 | 63)) {
+        assert_eq!(rbl_anlz::cue_colour(nearest_colour(*rgb)), Some(*rgb), "{index}");
+    }
+    assert!(!matches!(nearest_colour([0; 3]), 0 | 63));
+}
+
+/// `SERATO_FILES` names a text file listing real tagged files, one a line.
+/// They are only read.
+#[test]
+#[ignore = "needs files tagged by Serato"]
+fn real_files_get_their_analysis() {
+    let list = std::fs::read_to_string(std::env::var("SERATO_FILES").unwrap()).unwrap();
+    let files: Vec<&str> = list.lines().step_by(25).collect();
+    assert!(!files.is_empty());
+    for file in files {
+        let file = Path::new(file);
+        let stick = MissingFile {
+            source: file.into(), device_id: 1, device_path: String::new(), format: FORMAT, verified_copy: None, name: String::new(),
+            artist: String::new(), album: String::new(), bytes: 0, bpm_x100: 0, key: String::new(), analysis: String::new(),
+        };
+        let started = std::time::Instant::now();
+        let made = prepare_analysis("1", file, &stick).unwrap();
+        let tags = rbl_serato::tags::read(file).unwrap();
+        let dat = rbl_anlz::parse(&made.files[0].1).unwrap();
+        let grid = dat.beat_grid().unwrap();
+        let ext = rbl_anlz::parse(&made.files[1].1).unwrap();
+        let columns = ext.section(b"PWV3").unwrap().payload.len();
+        println!("{} beats, bpm {}, {} cues, {columns} columns for {} ms, took {:?}", grid.len(), made.bpm, made.cues.len(), tags.duration_ms, started.elapsed());
+        assert_eq!((grid.len(), made.cues.len()), (tags.beats().len(), tags.cues.iter().filter(|c| c.index < 8).count()));
+        // 150 columns a second, within a second of the file's length.
+        assert!(columns.abs_diff(tags.duration_ms as usize * 150 / 1_000) < 150);
+    }
+}

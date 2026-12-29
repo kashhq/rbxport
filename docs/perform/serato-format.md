@@ -31,6 +31,28 @@ Cues keep their number, A to H. Serato numbers saved loops apart, but the
 player and the FLX4 only reach A to H, so a loop takes its own number if no cue
 has it, then the first free pad, and I to P (listed, on no pad) only when full.
 
+## Import
+
+Import Playlist on a crate runs upstream's import: files are copied off the
+stick, then the playlist and tracks are written in one transaction. What each
+new track then gets comes from the copy's own tags and audio:
+
+- cues and loops on the pads above, in the nearest rekordbox colour;
+- Serato's grid and its tempo, or our own analysis when the file has no grid;
+- rekordbox waveforms drawn from the audio; the key, when the collection has
+  one of that name.
+
+A track already imported is matched and left alone, as with a rekordbox stick.
+A song the collection has at another path is copied again: Serato's files do
+not say which collection track it is.
+
+## Known limits
+
+- Cue marks do not show in the track list: it would mean reading every file.
+- A crate holding both tracks and crates opens expanded.
+- On a stick with both libraries, the metronome and waveform use rekordbox's
+  analysis if that library was browsed first; the drawn grid is Serato's.
+
 ## Tags in audio files
 
 - ID3 `GEOB` in MP3, WAV and AIFF. FLAC comments and M4A atoms are base64 of a
