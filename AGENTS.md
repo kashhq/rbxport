@@ -45,6 +45,8 @@ Ours, additive on top:
 - Cue bus: `rbl-deck` renders a second stereo pair (the headphone mix) into
   output lanes 3–4 when the device has them. Marked `FLX:` edits.
 
+- LIBRARY / PERFORM: `src/perform/performMode.ts` owns every transition. In
+  App.tsx, `stage` is which decks are mounted and `layout` which are drawn.
 - FILTER: ours, `crates/rbl-deck/src/mixer/filter.rs`, hooked into upstream's
   `Channel::process` after the EQ and before the headphone tap.
 

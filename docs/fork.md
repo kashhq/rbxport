@@ -23,6 +23,7 @@ need no marker; their paths are listed below.
 | `crates/rbl-controller/` | Tauri-free controller logic: MIDI bytes ⇄ typed events, LED model, per-controller maps (FLX4 first). |
 | `src-tauri/src/perform/` | The app side: device discovery and hot-plug, the MIDI thread, the fast path into `rbl-deck`, the slow path (events to the UI), LED feedback. |
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
+| `e2e/perform-mode.spec.ts` | LIBRARY / PERFORM in a real browser. |
 | `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
 | `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
 | `crates/rbl-deck/src/mixer/filter.rs` | The FILTER knob's low-pass and high-pass. |
@@ -40,7 +41,7 @@ marked. Add to this list in the same change as the edit.
   `mod network_labels;`;
   `crate::perform::start(app.handle())` in `setup` after
   `spawn_library_load` (it manages `Arc<Perform>` itself and starts the
-  controller watcher); `perform_status, perform_leds` at the end of
+  controller watcher); `perform_status, perform_leds, perform_resync` at the end of
   `generate_handler!`.
 - `src-tauri/Cargo.toml` (1): the `rbl-controller` path dependency after
   `rbl-deck` (`midir` was already there per platform).
@@ -57,14 +58,30 @@ marked. Add to this list in the same change as the edit.
   fails if a sync loses the line or adds another place that asks a feed.
   `src/views/settings/AboutPane.tsx` (2): an import, and our sentence in place
   of the one about background updates.
-- `src/app/App.tsx`: four `FLX:` lines: the `usePublishPerformSync` import
+- `src/app/App.tsx`, the controller: four `FLX:` lines: the `usePublishPerformSync` import
   after the `useNativeMenu` import; the lazy `PerformBridge` import after the
   other `lazy(...)` dialogs; `usePublishPerformSync(sync.on)` right after the
   `sync` state (`on` is the button's light; not `isFollowing`, which is false
   on the master); `<Suspense fallback={null}><PerformBridge /></Suspense>`
   right after `<ConfirmHost />` in the render.
-- `src/lib/shortcuts.ts`: one `FLX:` line in the `Action` union,
-  `"cueRelease"` after `"cue"`. No key binds it. (`loadPlayer2` is
+- `src/app/App.tsx`, LIBRARY / PERFORM (the logic is `src/perform/performMode.ts`):
+  `usePerformMode(...)` and `stage` right after the `layout` state;
+  `changeLayout` asks `chooseLayout` first, and is a `useEventCallback` so it
+  reads the current mode; `togglePerformMode` in `SHELL_COMMANDS`; the
+  `performing` prop and the decks' extra class. `deckCount(stage)` replaces
+  `deckCount(layout)` wherever the question is which decks are *mounted*
+  (Traffic Light, `twoDecks`, continuous play, scripts, the lists' `players`,
+  the decks, mixer strip, deck B, deck A's sync props). What is *drawn* (the
+  transport rail, `data-mixer`, zoom and jump) still reads `layout`. A new
+  upstream `deckCount(layout)` has to be sorted into one or the other.
+- `src/views/topbar/TopBar.tsx` (5): the `ModeSwitch` import, its
+  `performing` prop, and the switch after `LayoutMenu`.
+- `src/views/player/MixerStrip.tsx` (5): `performResync()` after each of the
+  strip's three resets (channels, crossfader on mount, crossfader on
+  unmount), so a connected controller keeps its knobs and faders.
+- `src/lib/shortcuts.ts`: three `FLX:` lines: `"togglePerformMode"` in the
+  `Action` union and its binding (command + E) before `menu.import`, and
+  `"cueRelease"` after `"cue"`. No key binds `cueRelease`. (`loadPlayer2` is
   upstream's since v1.10.0.)
 - `src/views/player/Player.tsx`: four `FLX:` lines: the `usePublishPerformDeck`,
   `usePublishPerformLoop` import after the CSS module import; `usePublishPerformDeck(deck, { cues, padMode })`

@@ -178,3 +178,31 @@ EQ and FILTER already bypass the webview, so little would feel faster.
 Decision: keep Tauri. If the webview ever holds playing back, first move the
 button logic into Rust, then add a native performance window on `rbl-deck`.
 Consequence: pads, PLAY and loop buttons keep a webview hop.
+
+## 2026-12-28 — LIBRARY parks the decks instead of unmounting them
+
+Why: upstream's smaller layouts unmount deck B and the mixer strip, which
+pauses the deck, flattens trims, EQ and crossfader, and leaves the
+controller's buttons unanswered. That is no way to look something up mid-set.
+Decision: `performMode.ts` owns the mode. After PERFORM, LIBRARY draws its own
+layout while `stage` keeps both decks and the mixer mounted, hidden by CSS. A
+layout picked in PERFORM parks too; leaving a visible 2 PLAYER in LIBRARY
+still pauses, as upstream.
+Consequence: every `deckCount` in App.tsx asks about `stage` or `layout`.
+
+## 2026-12-28 — The hardware mixer outlives the mixer strip
+
+Why: the strip sets the engine to flat when it mounts, so pressing PERFORM
+with the FLX4 connected left the engine disagreeing with its knobs.
+Decision: each strip reset is followed, once it has landed, by
+`perform_resync`, which replays the controller's positions.
+Consequence: the on-screen strip still draws flat; it never showed hardware.
+
+## 2026-12-28 — Serato tags go on USB copies only
+
+Why (owner): Serato keeps cues and grids inside the audio files, and the
+collection's own files must never be modified by an export.
+Decision: a future Serato export tags the stick's copies, as a step of the
+export (like CDJ conversion), not a pass after it, which the next sync would
+undo. Serato export waits for a test stick opened in real Serato.
+Consequence: Serato does not see those cues on the computer's own files.

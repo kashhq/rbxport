@@ -20,6 +20,7 @@ import { useAppCost } from "@/store/useDiagnostics";
 import { VolumeKnob } from "./VolumeKnob";
 import type { PlayerLayout } from "@/lib/layout";
 import { LayoutMenu } from "./LayoutMenu";
+import { ModeSwitch } from "@/perform/ModeSwitch"; // FLX: LIBRARY / PERFORM
 import styles from "./TopBar.module.css";
 import { memo } from "react";
 import { useMasterDisplay } from "@/store/MasterOutput";
@@ -54,6 +55,7 @@ export interface TopBarProps {
   /** How much of the window the deck takes. rekordbox puts this at the left. */
   layout?: PlayerLayout;
   onLayoutChange?: (layout: PlayerLayout) => void;
+  performing?: boolean; // FLX: LIBRARY / PERFORM
 }
 
 /** 0 to 1, and never a NaN: a NaN width is a bar that does not draw. */
@@ -72,11 +74,13 @@ export function TopBar({
   audioLoad,
   layout = "one",
   onLayoutChange,
+  performing = false, // FLX: LIBRARY / PERFORM
 }: TopBarProps) {
   const filled = clamp(level);
   return (
     <header className={styles.topBar}>
       <LayoutMenu layout={layout} onChange={onLayoutChange} />
+      <ModeSwitch performing={performing} />{/* FLX: LIBRARY / PERFORM */}
 
       <span className={styles.spacer} />
 

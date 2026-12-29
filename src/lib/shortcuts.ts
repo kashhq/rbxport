@@ -70,6 +70,7 @@ export type Action =
   // actions with shift are Player B's.
   | "playPause"
   | "cue"
+  | "togglePerformMode" // FLX: LIBRARY / PERFORM
   | "cueRelease" // FLX: letting go of the controller's CUE; no key binds it
   | "quantize"
   | "jumpBack"
@@ -773,6 +774,7 @@ export const BINDINGS: readonly Binding[] = [
   { id: "volumeUp", group: "General", label: "Volume", chord: { key: "F12", metaKey: true }, action: "volumeUp", command: "3003" },
   { id: "volumeDown", group: "General", label: "Volume Down", chord: { key: "F11", metaKey: true }, action: "volumeDown", command: "3004" },
   { id: "mute", group: "General", label: "Mute", chord: { key: "F10", metaKey: true }, action: "mute", command: "3005" },
+  { id: "perform.mode", group: "General", label: "Library / Perform", chord: { key: "e", metaKey: true }, action: "togglePerformMode", pane: "General" }, // FLX: LIBRARY / PERFORM
   { id: "menu.import", group: "Menu", label: "Import File", chord: { key: "o", metaKey: true }, command: "2000" },
   { id: "menu.settings", group: "Menu", label: "Preferences", chord: { key: ",", metaKey: true }, command: "200a" },
   { id: "menu.info", group: "Menu", label: "Information Window", chord: { key: "i", metaKey: true }, command: "b103" },

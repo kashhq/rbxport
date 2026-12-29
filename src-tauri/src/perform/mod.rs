@@ -11,8 +11,9 @@
 //!   is also the only thread that asks the `Player` for its engine, and it
 //!   decides whether the cue bus is wanted.
 //!
-//! `HostState` is shared by the input callback and `perform-out` only, so its
-//! lock is never contended by a command; the bridge's report has its own.
+//! `HostState` is shared by the input callback and `perform-out`; the only
+//! command that takes its lock is `perform_resync`, once per layout change.
+//! The bridge's report has its own.
 //!
 //! The callback never touches `Player`: its engine lock is held across
 //! opening the audio device. It upgrades [`Perform::engine`], a `Weak` that
@@ -116,6 +117,20 @@ impl Perform {
         }
     }
 
+    /// Puts the controller's positions back on the engine it already drives,
+    /// after the interface's mixer strip has set that engine to flat. With no
+    /// controller there are no positions (`HostState::release`).
+    fn resync(&self) {
+        let host = self.host.lock();
+        // After the guard, so it is dropped while the lock is still held.
+        let Some(engine) = self.engine.lock().upgrade() else { return };
+        let ops = host.replay();
+        tracing::debug!(ops = ops.len(), "perform: controller state re-applied after a mixer reset");
+        for op in ops {
+            route::apply_fast(op, &engine);
+        }
+    }
+
     /// The next LED messages for this connection.
     pub fn led_messages(&self, engine: Option<&Arc<Engine>>, frames: &mut LedFrames) -> Vec<[u8; 3]> {
         let snapshot = engine.as_ref().map(|engine| engine.snapshot());
@@ -195,4 +210,50 @@ pub fn perform_leds(perform: State<'_, Arc<Perform>>, leds: PerformLedsDto) {
     let report = leds::ui_decks(leds);
     tracing::trace!(?report, "perform: LED report from the bridge");
     *perform.ui.lock() = report;
+}
+
+/// `perform_resync`: the mixer strip came or went and left the engine flat.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri hands the state over by value")]
+pub fn perform_resync(perform: State<'_, Arc<Perform>>) {
+    perform.resync();
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a test")]
+mod tests {
+    use rbl_controller::{Deck, DeckControl, GlobalControl};
+    use rbl_deck::NullSink;
+
+    use super::*;
+
+    #[test]
+    fn a_resync_puts_the_hardware_back_after_the_strip_flattens_the_engine() {
+        let events: rbl_deck::EventSink = Arc::new(|_| {});
+        let engine = Arc::new(Engine::with_sink(|render| Ok(Arc::new(NullSink::new(48_000, render))), &events).unwrap());
+        let perform = Perform::default();
+        {
+            let mut host = perform.host.lock();
+            for event in [
+                Event::Deck14 { deck: Deck::B, control: DeckControl::Trim, value: 0 },
+                Event::Global14 { control: GlobalControl::Crossfader, value: 0 },
+            ] {
+                let _ = route::decide(event, &mut host, Instant::now());
+            }
+        }
+        // No engine yet: nothing to put back, and nothing to panic on.
+        perform.resync();
+        perform.cache(Some(&engine));
+        engine.mixer().channels[1].set_trim(1.0);
+        engine.mixer().set_crossfade(0.5);
+        perform.resync();
+        assert!(engine.mixer().channels[1].trim() < 0.01);
+        assert!(engine.mixer().crossfade() < 0.01);
+
+        // Unplugged: the strip's flat mixer stands.
+        perform.host.lock().release();
+        engine.mixer().set_crossfade(0.5);
+        perform.resync();
+        assert!((engine.mixer().crossfade() - 0.5).abs() < f32::EPSILON);
+    }
 }
