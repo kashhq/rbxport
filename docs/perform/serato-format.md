@@ -64,11 +64,17 @@ Export Playlist lists each stick a second time as "NAME (Serato)". It writes:
   cues and hot cues I to P have no place in Serato and stay behind. With no hot
   cue or no grid to write, the file's own Serato tag of that kind stays.
 - `_Serato_/database V2` and one crate a playlist or folder. Records already
-  there are kept byte for byte, tracks a user added to our crate stay in it, and
+  there are kept byte for byte, and
   the database as first found is kept as `database V2.before-rbxport`. A
   database that cannot be read stops the export before anything is written.
 - `Serato Music/.rbxport.json`: what was written, so the next export copies only
   what changed.
+
+A crate changed in Serato keeps its order, additions and removals: tracks new to
+the playlist go at its end. A crate of the same name that we did not write is
+left alone and ours gets a number. A track whose source is missing keeps its
+last copy and its place. The record is saved before each copy, so a stop never
+makes our own copy look edited.
 
 Nothing is deleted: a track taken off the playlist leaves the crate, not the
 stick, and a renamed playlist gets a new crate beside the old one. A copy whose

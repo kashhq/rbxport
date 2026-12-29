@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
-
 use super::*;
 
 struct Rig { music: tempfile::TempDir, stick: tempfile::TempDir, tracks: Vec<SourceTrack> }
@@ -47,7 +45,7 @@ impl Rig {
     }
 
     fn export(&self) -> AppResult<ExportReportDto> {
-        export(self.stick.path(), &self.tracks, &Self::playlists(), 9, &|| Ok(()), &mut |_, _| {})
+        export(self.stick.path(), &self.tracks, &Self::playlists(), 9, &|| Ok(()), &|| false, &mut |_, _| {})
     }
 
     fn library(&self) -> library::Library { library::read(self.stick.path()).unwrap().unwrap() }
@@ -114,12 +112,14 @@ fn serato_s_own_library_and_files_stay() {
     std::fs::write(rig.copy("a.wav"), b"someone else's").unwrap();
     let theirs = write::database(None, &[Listing { refresh: false, track: Track { path: "mine.mp3".into(), title: "Mine".into(), ..Track::default() } }]).unwrap();
     std::fs::write(rig.stick.path().join("_Serato_/database V2"), &theirs).unwrap();
-    std::fs::write(crates.join("Sets%%Friday.crate"), write::new_crate(&["mine.mp3".into()])).unwrap();
+    let friday = write::new_crate(&["mine.mp3".into()]);
+    std::fs::write(crates.join("Sets%%Friday.crate"), &friday).unwrap();
     assert_eq!(counts(&rig.export().unwrap()), (2, 0, 0, 0, true));
     assert_eq!(std::fs::read(rig.copy("a.wav")).unwrap(), b"someone else's");
+    assert_eq!(std::fs::read(crates.join("Sets%%Friday.crate")).unwrap(), friday, "a crate of the same name is not ours");
     let library = rig.library();
     assert_eq!((library.tracks.len(), library.tracks[0].title.as_str()), (3, "Mine"));
-    assert_eq!(library.crates[1].tracks.last().unwrap(), "mine.mp3");
+    assert_eq!(library.crates.iter().map(|c| (c.name.as_str(), c.tracks.len())).collect::<Vec<_>>(), [("Sets", 0), ("Friday", 1), ("Friday (2)", 2)]);
     assert_eq!(std::fs::read(rig.stick.path().join("_Serato_/database V2.before-rbxport")).unwrap(), theirs);
 }
 
@@ -137,7 +137,7 @@ fn a_stopped_export_leaves_no_listing_and_the_next_one_goes_on() {
     let rig = Rig::new();
     let calls = std::cell::Cell::new(0);
     let stop = || { calls.set(calls.get() + 1); if calls.get() > 1 { Err(AppError::new(ErrorKind::Cancelled, "Export cancelled.")) } else { Ok(()) } };
-    assert!(export(rig.stick.path(), &rig.tracks, &Rig::playlists(), 9, &stop, &mut |_, _| {}).is_err());
+    assert!(export(rig.stick.path(), &rig.tracks, &Rig::playlists(), 9, &stop, &|| false, &mut |_, _| {}).is_err());
     assert!(!rig.stick.path().join("_Serato_").exists());
     assert_eq!(counts(&rig.export().unwrap()), (1, 0, 1, 0, true));
 }
@@ -163,7 +163,106 @@ fn playlists_of_one_name_get_a_crate_each() {
     let mut playlists = Rig::playlists();
     playlists.push(SourcePlaylist { id: 7, track_indices: vec![0], ..playlists[1].clone() });
     for _ in 0..2 {
-        export(rig.stick.path(), &rig.tracks, &playlists, 9, &|| Ok(()), &mut |_, _| {}).unwrap();
+        export(rig.stick.path(), &rig.tracks, &playlists, 9, &|| Ok(()), &|| false, &mut |_, _| {}).unwrap();
         assert_eq!(rig.library().crates.iter().map(|c| (c.name.as_str(), c.tracks.len())).collect::<Vec<_>>(), [("Sets", 0), ("Friday", 2), ("Friday (2)", 1)]);
     }
+}
+
+fn friday(rig: &Rig) -> PathBuf { rig.stick.path().join("_Serato_/Subcrates/Sets%%Friday.crate") }
+
+#[test]
+fn exporting_with_the_music_drive_unplugged_keeps_the_crate_and_says_so() {
+    let rig = Rig::new();
+    rig.export().unwrap();
+    let before = std::fs::read(friday(&rig)).unwrap();
+    for track in &rig.tracks { std::fs::remove_file(&track.source_path).unwrap(); }
+    let report = rig.export().unwrap();
+    assert_eq!((report.skipped.len(), report.up_to_date, report.verified), (2, false, true));
+    assert_eq!(std::fs::read(friday(&rig)).unwrap(), before);
+}
+
+#[test]
+fn a_copy_replaced_just_before_a_stop_is_still_ours() {
+    let mut rig = Rig::new();
+    rig.export().unwrap();
+    let receipt = rig.stick.path().join(FOLDER).join(RECEIPT);
+    // Each time: what the receipt says when the stick goes after the save,
+    // with the old file still there and with the new one in place.
+    for replaced in [false, true] {
+        let old = std::fs::read(rig.copy("a.wav")).unwrap();
+        rig.tracks[0].cues.as_mut().unwrap()[0].time_ms += 10;
+        let was = Receipt::load(rig.stick.path()).unwrap().tracks["9:1:"].hash.clone();
+        rig.export().unwrap();
+        let mut stopped = Receipt::load(rig.stick.path()).unwrap();
+        let copied = stopped.tracks.get_mut("9:1:").unwrap();
+        (copied.size, copied.modified, copied.was) = (0, 0, Some(was));
+        std::fs::write(&receipt, serde_json::to_vec(&stopped).unwrap()).unwrap();
+        if !replaced { std::fs::write(rig.copy("a.wav"), old).unwrap(); }
+        rig.tracks[0].cues.as_mut().unwrap()[0].time_ms += 10;
+        assert_eq!(counts(&rig.export().unwrap()), (0, 1, 1, 0, true), "replaced: {replaced}");
+    }
+}
+
+#[test]
+fn the_receipt_names_a_copy_before_it_is_made() {
+    let rig = Rig::new();
+    let mut receipt = Receipt::default();
+    // A folder where the copy should go stops it after the save.
+    std::fs::create_dir_all(rig.stick.path().join(FOLDER)).unwrap();
+    std::fs::write(rig.stick.path().join(FOLDER).join("AC_DC"), b"").unwrap();
+    assert!(place(rig.stick.path(), &rig.tracks[0], "9:1:", &mut receipt, &mut Vec::new()).is_err());
+    assert_eq!(Receipt::load(rig.stick.path()).unwrap().tracks["9:1:"].modified, 0);
+    std::fs::remove_file(rig.stick.path().join(FOLDER).join("AC_DC")).unwrap();
+    rig.export().unwrap();
+    assert!(rig.copy("a.wav").is_file(), "the claimed name is used, not a numbered one");
+}
+
+#[test]
+fn a_track_that_became_another_type_gets_another_file() {
+    let mut rig = Rig::new();
+    rig.export().unwrap();
+    let new = rig.music.path().join("a.wave");
+    std::fs::rename(&rig.tracks[0].source_path, &new).unwrap();
+    rig.tracks[0].source_path = new;
+    assert_eq!(counts(&rig.export().unwrap()), (1, 0, 1, 0, true));
+    assert!(rig.library().crates[1].tracks[1].ends_with("a.wave"));
+}
+
+#[test]
+fn a_renamed_playlist_leaves_its_old_crate_to_nobody() {
+    let rig = Rig::new();
+    let go = |playlists: &[SourcePlaylist]| export(rig.stick.path(), &rig.tracks, playlists, 9, &|| Ok(()), &|| false, &mut |_, _| {}).unwrap();
+    let list = |id: u64, name: &str, track_indices: Vec<usize>| SourcePlaylist { id, name: name.into(), track_indices, ..Default::default() };
+    go(&[list(1, "\u{c9}t\u{e9}", vec![0, 1])]);
+    go(&[list(1, "B", vec![0, 1]), list(2, "e\u{301}te\u{301}", vec![0])]);
+    let crates: Vec<_> = rig.library().crates.into_iter().map(|c| c.tracks.len()).collect();
+    assert_eq!(crates.len(), 3, "one name in another case and form still gets a file of its own");
+    assert_eq!(crates.iter().sum::<usize>(), 5);
+}
+
+#[test]
+fn a_damaged_crate_or_serato_opened_meanwhile_stops_it() {
+    let rig = Rig::new();
+    let database = rig.stick.path().join("_Serato_/database V2");
+    assert!(export(rig.stick.path(), &rig.tracks, &Rig::playlists(), 9, &|| Ok(()), &|| true, &mut |_, _| {}).is_err());
+    assert!(!database.exists());
+    rig.export().unwrap();
+    let before = std::fs::read(&database).unwrap();
+    std::fs::write(friday(&rig), b"otrk\0\0\0\x09x").unwrap();
+    std::fs::remove_dir_all(rig.stick.path().join(FOLDER).join("AC_DC")).unwrap();
+    assert!(rig.export().is_err());
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    assert!(!rig.copy("a.wav").exists(), "stopped before copying");
+}
+
+#[test]
+fn a_receipt_cannot_name_a_file_outside_our_folder() {
+    let rig = Rig::new();
+    rig.export().unwrap();
+    let mut receipt = Receipt::load(rig.stick.path()).unwrap();
+    receipt.tracks.get_mut("9:1:").unwrap().path = format!("{FOLDER}/../x.wav");
+    receipt.crates.values_mut().for_each(|c| c.file = "../x.crate".into());
+    receipt.save(rig.stick.path()).unwrap();
+    let loaded = Receipt::load(rig.stick.path()).unwrap();
+    assert_eq!((loaded.tracks.len(), loaded.crates.len()), (1, 0));
 }

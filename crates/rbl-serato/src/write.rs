@@ -101,20 +101,32 @@ fn entry(path: &str) -> Vec<u8> {
     record("otrk", &text("ptrk", path))
 }
 
-/// `existing` listing `paths`, then whatever was added to it in Serato: the
-/// tracks that are neither in `paths` nor in `before`, the last list written.
+/// `existing` brought up to date with `paths`. `before` is the list this app
+/// last gave it; a crate that no longer matches it was changed in Serato. Then
+/// its order, additions and removals stay: tracks gone from the playlist leave
+/// it, and tracks new to the playlist go at the end.
 pub fn update_crate(existing: &[u8], before: &[String], paths: &[String]) -> Result<Vec<u8>> {
-    let ours: HashSet<&str> = before.iter().chain(paths).map(String::as_str).collect();
-    let (mut head, mut added) = (Vec::new(), Vec::new());
+    let (mut head, mut listed) = (Vec::new(), Vec::new());
     for found in records(existing)? {
-        if found.tag != b"otrk" {
+        if found.tag == b"otrk" {
+            let path = records(found.data)?.iter().find(|f| f.tag == b"ptrk").map(|f| clean_path(f.data)).unwrap_or_default();
+            listed.push((path, found.to_bytes()));
+        } else {
             head.extend(found.to_bytes());
-        } else if !records(found.data)?.iter().find(|f| f.tag == b"ptrk").is_some_and(|f| ours.contains(clean_path(f.data).as_str())) {
-            added.extend(found.to_bytes());
         }
     }
-    for path in paths { head.extend(entry(path)); }
-    head.extend(added);
+    let same = |list: &[String]| listed.iter().map(|(path, _)| path).eq(list);
+    if before == paths || same(paths) { return Ok(existing.to_vec()); }
+    if same(before) {
+        for path in paths { head.extend(entry(path)); }
+        return Ok(head);
+    }
+    let (was, wanted): (HashSet<&String>, HashSet<&String>) = (before.iter().collect(), paths.iter().collect());
+    let present: HashSet<&String> = listed.iter().map(|(path, _)| path).collect();
+    for (path, bytes) in &listed {
+        if wanted.contains(path) || !was.contains(path) { head.extend(bytes); }
+    }
+    for path in paths.iter().filter(|path| !was.contains(path) && !present.contains(path)) { head.extend(entry(path)); }
     Ok(head)
 }
 
@@ -181,11 +193,16 @@ mod tests {
     }
 
     #[test]
-    fn an_updated_crate_keeps_what_was_added_in_serato() {
-        let first = new_crate(&paths(&["a", "b"]));
-        let edited = [first, entry("theirs")].concat();
-        let updated = update_crate(&edited, &paths(&["a", "b"]), &paths(&["c", "a"])).unwrap();
-        assert_eq!(updated, new_crate(&paths(&["c", "a", "theirs"])));
+    fn an_updated_crate_keeps_what_was_changed_in_serato() {
+        let update = |now: &[&str], before: &[&str], to: &[&str]| {
+            let crate_of = |list: &[&str]| new_crate(&paths(list));
+            let updated = update_crate(&crate_of(now), &paths(before), &paths(to)).unwrap();
+            crate::library::read_crate(&updated).unwrap().join(" ")
+        };
+        assert_eq!(update(&["a", "b"], &["a", "b"], &["c", "a"]), "c a", "untouched in Serato: the playlist's order");
+        assert_eq!(update(&["c", "x", "a", "b"], &["a", "b", "c"], &["a", "b", "c"]), "c x a b", "nothing new: left as it is");
+        assert_eq!(update(&["c", "x", "a"], &["a", "b", "c"], &["n", "a", "b"]), "x a n", "b was taken out in Serato, c off the playlist");
+        assert_eq!(update(&["b", "a"], &["a"], &["b", "a"]), "b a", "written, but not yet recorded");
     }
 
     #[test]

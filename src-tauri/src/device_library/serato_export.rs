@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rbl_export::{ExportWarning, SourcePlaylist, SourceTrack};
@@ -33,8 +33,6 @@ const RECEIPT: &str = ".rbxport.json";
 /// Raised when the tags written for the same cues and grid change, so the
 /// next export writes them again.
 const TAGS_VERSION: u32 = 1;
-/// How many copies are made between saves of the receipt.
-const SAVE_EVERY: usize = 10;
 
 /// A copy as this app left it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,11 +44,21 @@ struct Copied {
     hash: String,
     /// The source, cues and grid it was made from.
     recipe: String,
+    /// The copy this one was to replace. The receipt is saved before the copy
+    /// is made, so after a stop the file is one or the other, and ours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    was: Option<String>,
 }
+
+/// What a file on the stick is, next to what was recorded of it.
+enum Found { Ours, Replaced, Edited }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CrateWritten {
     file: String,
+    /// The name it was asked for under; [`file`](Self::file) can have a number.
+    asked: String,
+    /// What this app last listed in it.
     tracks: Vec<String>,
 }
 
@@ -63,21 +71,27 @@ struct Receipt {
 impl Receipt {
     fn load(root: &Path) -> AppResult<Self> {
         match std::fs::read(root.join(FOLDER).join(RECEIPT)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).or_else(|error| {
-                // Without it every track is copied again beside the old one,
-                // which only costs space.
-                tracing::warn!(%error, "the Serato export's record on the stick cannot be read");
-                Ok(Self::default())
-            }),
+            Ok(bytes) => {
+                let mut receipt: Self = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                    // Without it every track is copied again beside the old
+                    // one, which only costs space.
+                    tracing::warn!(%error, "the Serato export's record on the stick cannot be read");
+                    Self::default()
+                });
+                // The stick may come from anyone: nothing outside our folders.
+                let plain = |path: &str| Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_)));
+                receipt.tracks.retain(|_, copied| plain(&copied.path) && Path::new(&copied.path).starts_with(FOLDER));
+                receipt.crates.retain(|_, written| plain(&written.file) && !written.file.contains(['/', '\\']));
+                Ok(receipt)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(stick_error(&error)),
         }
     }
 
-    fn save(&self, root: &Path) -> AppResult<()> {
-        let bytes = serde_json::to_vec(self).map_err(|e| AppError::internal(e.to_string()))?;
-        rbl_core::durable::create_dir_all(root.join(FOLDER)).map_err(|e| stick_error(&e))?;
-        rbl_core::durable::write(&root.join(FOLDER).join(RECEIPT), &bytes).map_err(|e| stick_error(&e))
+    fn save(&self, root: &Path) -> std::io::Result<()> {
+        rbl_core::durable::create_dir_all(root.join(FOLDER))?;
+        rbl_core::durable::write(&root.join(FOLDER).join(RECEIPT), &serde_json::to_vec(self)?)
     }
 }
 
@@ -92,6 +106,12 @@ fn library_error(error: &rbl_serato::Error) -> AppError {
 
 fn is_serato_running() -> bool {
     rbl_db::process_running(|name| name.starts_with("serato dj"))
+}
+
+/// A name as a FAT or exFAT drive compares it.
+fn folded(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
 }
 
 /// Export Playlist for Serato: `playlist` is what `export_playlist` takes.
@@ -111,7 +131,7 @@ pub async fn export_playlist_to_serato<R: tauri::Runtime>(
             .map_err(|_| AppError::new(ErrorKind::NotFound, "That history is not in the library."))?;
         let playlists = if history.is_some() { Vec::new() } else { vec![playlist] };
         let selection = ExportSelection::from_sources(&state, &library, &share, &playlists, history.as_slice(), &[], false)?;
-        let result = export(root, &selection.tracks, &selection.playlists, selection.sync.db_id, &|| reservation.check(root), &mut |at, title| {
+        let result = export(root, &selection.tracks, &selection.playlists, selection.sync.db_id, &|| reservation.check(root), &is_serato_running, &mut |at, title| {
             // From here on it is seconds, and stopping would leave it half listed.
             if at == selection.tracks.len() { set_export_stage(&app, root, "writing"); } else { progress(&reservation, "copying", at, selection.tracks.len(), title); }
         });
@@ -190,25 +210,29 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 }
 
 impl Copied {
-    /// Whether the file is still what this app wrote. Its time alone is not
-    /// proof it changed: a FAT drive's times move with the time zone.
-    fn is_untouched(&self, root: &Path) -> std::io::Result<bool> {
+    /// Reads the file, unless it is `wanted` as it is and its size and time
+    /// match. Those prove nothing before replacing it: a tag edit can keep the
+    /// size, and FAT times are 2 seconds apart and move with the time zone.
+    fn find(&self, root: &Path, wanted: bool) -> std::io::Result<Found> {
         let at = root.join(&self.path);
         let meta = std::fs::metadata(&at)?;
-        Ok(meta.len() == self.size && (modified(&meta) == self.modified || hash_file(&at)? == self.hash))
+        if wanted && self.modified != 0 && meta.len() == self.size && modified(&meta) == self.modified { return Ok(Found::Ours); }
+        let hash = hash_file(&at)?;
+        Ok(if hash == self.hash { Found::Ours } else if self.was.as_ref() == Some(&hash) { Found::Replaced } else { Found::Edited })
     }
 }
 
 /// A free name for `track`'s copy, relative to the stick's root.
-fn free_path(root: &Path, track: &SourceTrack, receipt: &Receipt) -> Option<String> {
+fn free_path(root: &Path, track: &SourceTrack, key: &str, receipt: &Receipt) -> Option<String> {
     let name = track.source_path.file_name()?.to_string_lossy().into_owned();
     // The names an export gives artists, albums and files, FAT-safe.
     let placed = rbl_export::device_import::candidate(Path::new(""), &track.artist, &track.album, &name);
     let folder = Path::new(FOLDER).join(placed.parent()?.strip_prefix("Contents").ok()?);
     let name = placed.file_name()?.to_string_lossy().into_owned();
+    let taken: HashSet<String> = receipt.tracks.iter().filter(|(other, _)| *other != key).map(|(_, copied)| folded(&copied.path)).collect();
     (0..10_000).map(|n| if n == 0 { name.clone() } else { rbl_export::device_import::numbered(&name, n) }).map(|name| folder.join(name)).find_map(|at| {
         let path = at.to_str()?.replace('\\', "/");
-        let claimed = receipt.tracks.values().any(|copied| copied.path.eq_ignore_ascii_case(&path));
+        let claimed = taken.contains(&folded(&path));
         (!claimed && root.join(&at).symlink_metadata().is_err()).then_some(path)
     })
 }
@@ -221,7 +245,7 @@ fn copy_bytes(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copies `from` to `path` on the stick, checked by reading it back, replacing
 /// what is there only when `replace` says it is ours.
-fn put(root: &Path, from: &Path, path: &str, replace: bool) -> std::io::Result<Copied> {
+fn put(root: &Path, from: &Path, path: &str, hash: &str, replace: bool) -> std::io::Result<std::fs::Metadata> {
     let to = root.join(path);
     let folder = to.parent().ok_or_else(|| std::io::Error::other("a copy needs a folder"))?;
     rbl_core::durable::create_dir_all(folder)?;
@@ -229,12 +253,10 @@ fn put(root: &Path, from: &Path, path: &str, replace: bool) -> std::io::Result<C
     std::io::copy(&mut std::fs::File::open(from)?, part.as_file_mut())?;
     part.as_file_mut().flush()?;
     rbl_core::durable::flush(part.as_file())?;
-    let hash = hash_file(from)?;
     if hash_file(part.path())? != hash { return Err(std::io::Error::other("the copy did not match")); }
     if replace { part.into_temp_path().persist(&to)?; } else { rbl_core::durable::persist_new(part.into_temp_path(), &to)?; }
     rbl_core::durable::sync_dir(folder)?;
-    let meta = std::fs::metadata(&to)?;
-    Ok(Copied { path: path.to_owned(), size: meta.len(), modified: modified(&meta), hash, recipe: String::new() })
+    std::fs::metadata(&to)
 }
 
 /// What a track's step of the export came to.
@@ -247,16 +269,27 @@ enum Step {
     Updated,
 }
 
-/// Puts one track on the stick, or finds it there. `Ok(Err(..))` is a track to
-/// leave out; an outer error stops the export.
+/// The copy a receipt has of `key`, when it is still there.
+fn held(root: &Path, key: &str, receipt: &Receipt) -> Option<Copied> {
+    receipt.tracks.get(key).filter(|copied| root.join(&copied.path).is_file()).cloned()
+}
+
+/// Puts one track on the stick, or finds it there.
 fn place(root: &Path, track: &SourceTrack, key: &str, receipt: &mut Receipt, warnings: &mut Vec<ExportWarning>) -> std::io::Result<(String, Step)> {
     let meta = std::fs::metadata(&track.source_path)?;
     let (cues, grid) = (cues_of(track), grid_of(track));
     let recipe = blake3::hash(format!("{TAGS_VERSION} {} {} {cues:?} {grid:?} {}", meta.len(), modified(&meta), track.source_path.display()).as_bytes()).to_hex().to_string();
-    let held = receipt.tracks.get(key).filter(|copied| root.join(&copied.path).is_file()).cloned();
+    // A source of another type is another file: its name would be wrong.
+    let kind = |path: &Path| path.extension().map(std::ffi::OsStr::to_ascii_lowercase);
+    let held = held(root, key, receipt).filter(|copied| kind(Path::new(&copied.path)) == kind(&track.source_path));
+    let mut was = None;
     if let Some(copied) = &held {
-        if !copied.is_untouched(root)? { return Ok((copied.path.clone(), Step::Edited)); }
-        if copied.recipe == recipe { return Ok((copied.path.clone(), Step::Same)); }
+        match copied.find(root, copied.recipe == recipe)? {
+            Found::Edited => return Ok((copied.path.clone(), Step::Edited)),
+            Found::Ours if copied.recipe == recipe => return Ok((copied.path.clone(), Step::Same)),
+            Found::Ours => was = Some(copied.hash.clone()),
+            Found::Replaced => was.clone_from(&copied.was),
+        }
     }
 
     let extension = track.source_path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
@@ -269,27 +302,37 @@ fn place(root: &Path, track: &SourceTrack, key: &str, receipt: &mut Receipt, war
     }
     let path = match &held {
         Some(copied) => copied.path.clone(),
-        None => free_path(root, track, receipt).ok_or_else(|| std::io::Error::other("no free name for the file"))?,
+        None => free_path(root, track, key, receipt).ok_or_else(|| std::io::Error::other("no free name for the file"))?,
     };
-    let copied = Copied { recipe, ..put(root, &tagged, &path, held.is_some())? };
+    let hash = hash_file(&tagged)?;
+    let mut copied = Copied { path: path.clone(), size: 0, modified: 0, hash, recipe, was };
+    receipt.tracks.insert(key.to_owned(), copied.clone());
+    receipt.save(root)?;
+    let meta = put(root, &tagged, &path, &copied.hash, held.is_some())?;
+    (copied.size, copied.modified, copied.was) = (meta.len(), modified(&meta), None);
     receipt.tracks.insert(key.to_owned(), copied);
     Ok((path, if held.is_some() { Step::Updated } else { Step::Added }))
 }
 
+fn read_database(root: &Path) -> AppResult<Option<Vec<u8>>> {
+    match std::fs::read(root.join("_Serato_/database V2")) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(stick_error(&error)),
+    }
+}
+
 fn export(
     root: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], db_id: u64,
-    check: &dyn Fn() -> AppResult<()>, progress: &mut dyn FnMut(usize, &str),
+    check: &dyn Fn() -> AppResult<()>, serato_open: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, &str),
 ) -> AppResult<ExportReportDto> {
     // Read first: a library that cannot be read is not added to.
-    let database = root.join("_Serato_/database V2");
-    let existing = match std::fs::read(&database) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(stick_error(&error)),
-    };
-    write::database(existing.as_deref(), &[]).map_err(|e| library_error(&e))?;
-
+    write::database(read_database(root)?.as_deref(), &[]).map_err(|e| library_error(&e))?;
     let mut receipt = Receipt::load(root)?;
+    for playlist in playlists {
+        let Some(written) = receipt.crates.get(&crate_key(db_id, playlist)) else { continue };
+        if let Ok(bytes) = std::fs::read(root.join(CRATES).join(&written.file)) { library::read_crate(&bytes).map_err(|e| library_error(&e))?; }
+    }
     let mut report = ExportReportDto {
         up_to_date: false, kept_existing: 0, converted: 0, warnings: Vec::new(), tracks: 0, playlists: 0, bytes_copied: 0, analysis_files: 0,
         reused: 0, removed: 0, tracks_added: 0, tracks_updated: 0, playlists_added: 0, playlists_removed: 0, skipped: Vec::new(), failed: Vec::new(), verified: false,
@@ -299,11 +342,12 @@ fn export(
     // Also when it stopped: the next export then finds these copies.
     let saved = receipt.save(root);
     copied?;
-    saved?;
+    saved.map_err(|e| stick_error(&e))?;
     check()?;
+    // Copying can take long enough for someone to open it.
+    if serato_open() { return Err(AppError::new(ErrorKind::ReadOnly, "Serato was opened during the export. Quit it and export again; the tracks already copied are kept.")); }
     progress(tracks.len(), "");
-    write_library(root, existing.as_deref(), &listings, playlists, db_id, &mut receipt, &mut report)?;
-    receipt.save(root)?;
+    write_library(root, &listings, playlists, db_id, &mut receipt, &mut report)?;
     Ok(report)
 }
 
@@ -318,9 +362,10 @@ fn copy_all(
         progress(at, &track.title);
         // The user's own file, already on this stick: listed, never tagged.
         let own = track.source_path.strip_prefix(root).ok().filter(|_| track.source_path.is_file()).and_then(Path::to_str).map(|p| p.replace('\\', "/"));
+        let key = format!("{db_id}:{}:{}", track.id, if track.id == 0 { track.source_path.to_string_lossy() } else { "".into() });
         let placed = match own {
             Some(path) => Ok((path, Step::Same)),
-            None => place(root, track, &format!("{db_id}:{}:{}", track.id, if track.id == 0 { track.source_path.to_string_lossy() } else { "".into() }), receipt, &mut report.warnings),
+            None => place(root, track, &key, receipt, &mut report.warnings),
         };
         let (path, step) = match placed {
             Ok(placed) => placed,
@@ -329,8 +374,9 @@ fn copy_all(
                 check()?;
                 if error.kind() == std::io::ErrorKind::StorageFull { return Err(stick_error(&error)); }
                 if track.source_path.is_file() { report.failed.push(format!("{}: {error}", track.title)); } else { report.skipped.push(track.title.clone()); }
-                listings.push(None);
-                continue;
+                // Its last copy still plays, so it stays in the crate.
+                let Some(copied) = held(root, &key, receipt) else { listings.push(None); continue };
+                (copied.path, Step::Same)
             }
         };
         let refresh = matches!(step, Step::Updated);
@@ -342,7 +388,6 @@ fn copy_all(
         }
         if matches!(step, Step::Added | Step::Updated) {
             report.bytes_copied += std::fs::metadata(root.join(&path)).map_or(0, |m| m.len());
-            if (report.tracks_added + report.tracks_updated) as usize % SAVE_EVERY == 0 { receipt.save(root)?; }
         }
         listings.push(Some(Listing { refresh, track: Track {
             path, title: track.title.clone(), artist: track.artist.clone(), album: track.album.clone(), genre: track.genre.clone(),
@@ -353,60 +398,76 @@ fn copy_all(
     Ok(())
 }
 
-fn write_library(
-    root: &Path, existing: Option<&[u8]>, listings: &[Option<Listing>], playlists: &[SourcePlaylist], db_id: u64,
-    receipt: &mut Receipt, report: &mut ExportReportDto,
-) -> AppResult<()> {
-    let folder = root.join("_Serato_");
-    let crates = folder.join("Subcrates");
-    rbl_core::durable::create_dir_all(&crates).map_err(|e| stick_error(&e))?;
-    let database = folder.join("database V2");
-    let all: Vec<Listing> = listings.iter().flatten().cloned().collect();
-    let new = write::database(existing, &all).map_err(|e| library_error(&e))?;
-    if existing != Some(new.as_slice()) {
-        // Serato's own, as it was before this app first added to it.
-        let backup = folder.join("database V2.before-rbxport");
-        if let Some(before) = existing.filter(|_| receipt.crates.is_empty() && !backup.exists()) {
-            rbl_core::durable::write(&backup, before).map_err(|e| stick_error(&e))?;
-        }
-        rbl_core::durable::write(&database, &new).map_err(|e| stick_error(&e))?;
-    }
+const CRATES: &str = "_Serato_/Subcrates";
 
-    let mut expected: Vec<(String, Vec<String>)> = Vec::new();
+fn crate_key(db_id: u64, playlist: &SourcePlaylist) -> String {
+    format!("{db_id}:{}:{}", playlist.id, playlist.history_id)
+}
+
+fn write_library(
+    root: &Path, listings: &[Option<Listing>], playlists: &[SourcePlaylist], db_id: u64, receipt: &mut Receipt, report: &mut ExportReportDto,
+) -> AppResult<()> {
+    let crates = root.join(CRATES);
+    rbl_core::durable::create_dir_all(&crates).map_err(|e| stick_error(&e))?;
+    let write_file = |at: &Path, bytes: &[u8]| rbl_core::durable::write(at, bytes).map_err(|e| stick_error(&e));
+    let database = root.join("_Serato_/database V2");
+    let existing = read_database(root)?;
+    let all: Vec<Listing> = listings.iter().flatten().cloned().collect();
+    let new = write::database(existing.as_deref(), &all).map_err(|e| library_error(&e))?;
+    let mut changed = existing.as_ref() != Some(&new);
+    if changed {
+        // Serato's own, as it was before this app first added to it.
+        let backup = root.join("_Serato_/database V2.before-rbxport");
+        if let Some(before) = existing.filter(|_| receipt.crates.is_empty() && !backup.exists()) { write_file(&backup, &before)?; }
+        write_file(&database, &new)?;
+    }
+    let mut written = vec![(database, new)];
+
     for playlist in playlists {
+        let asked = write::crate_file_name(&levels(playlists, playlist).iter().map(String::as_str).collect::<Vec<_>>());
+        if playlist.folder {
+            // It lists nothing itself, so one already there does as well.
+            let at = crates.join(&asked);
+            if !at.exists() { write_file(&at, &write::new_crate(&[]))?; changed = true; }
+            continue;
+        }
         let mut seen = HashSet::new();
         let paths: Vec<String> = playlist.track_indices.iter().filter_map(|&at| listings.get(at)?.as_ref())
             .map(|l| l.track.path.clone()).filter(|path| seen.insert(path.clone())).collect();
-        let key = format!("{db_id}:{}:{}", playlist.id, playlist.history_id);
-        let file = crate_file(playlists, playlist, &key, receipt);
-        let at = crates.join(&file);
-        let before = receipt.crates.get(&key).filter(|written| written.file == file).map(|written| written.tracks.clone()).unwrap_or_default();
+        let key = crate_key(db_id, playlist);
+        if receipt.crates.get(&key).is_none_or(|written| written.asked != asked) {
+            // Claimed before it is written, or after a stop it would look like
+            // someone else's.
+            let file = free_crate(&crates, &asked, receipt);
+            receipt.crates.insert(key.clone(), CrateWritten { file, asked, tracks: Vec::new() });
+            receipt.save(root).map_err(|e| stick_error(&e))?;
+        }
+        let Some(ours) = receipt.crates.get_mut(&key) else { continue };
+        let at = crates.join(&ours.file);
         let old = match std::fs::read(&at) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(stick_error(&error)),
         };
         let new = match &old {
-            Some(bytes) => write::update_crate(bytes, &before, &paths).map_err(|e| library_error(&e))?,
+            Some(bytes) => write::update_crate(bytes, &ours.tracks, &paths).map_err(|e| library_error(&e))?,
             None => write::new_crate(&paths),
         };
-        if old.as_ref() != Some(&new) { rbl_core::durable::write(&at, &new).map_err(|e| stick_error(&e))?; }
-        if !playlist.folder {
-            report.playlists += 1;
-            if old.is_none() { report.playlists_added += 1; }
-        }
-        expected.push((file.clone(), paths.clone()));
-        receipt.crates.insert(key, CrateWritten { file, tracks: paths });
+        if old.as_ref() != Some(&new) { write_file(&at, &new)?; changed = true; }
+        ours.tracks = paths;
+        report.playlists += 1;
+        if old.is_none() { report.playlists_added += 1; }
+        written.push((at, new));
     }
+    receipt.save(root).map_err(|e| stick_error(&e))?;
     report.tracks = count(all.len());
-    report.verified = reads_back(root, &all, &expected);
-    report.up_to_date = report.verified && report.tracks_added + report.tracks_updated == 0 && existing == Some(new.as_slice()) && report.playlists_added == 0;
+    report.verified = reads_back(root, &all, &written);
+    report.up_to_date = report.verified && !changed && report.tracks_added + report.tracks_updated == 0 && report.skipped.is_empty() && report.failed.is_empty();
     Ok(())
 }
 
-/// The crate file for `playlist`: its folders' names and its own. Two
-/// playlists of one name in one folder get numbers.
-fn crate_file(playlists: &[SourcePlaylist], playlist: &SourcePlaylist, key: &str, receipt: &Receipt) -> String {
+/// The names of a playlist's folders, then its own.
+fn levels(playlists: &[SourcePlaylist], playlist: &SourcePlaylist) -> Vec<String> {
     let mut levels = vec![playlist.name.clone()];
     let mut above = playlist.parent_id;
     // Bounded, in case a damaged tree goes in a circle.
@@ -415,25 +476,30 @@ fn crate_file(playlists: &[SourcePlaylist], playlist: &SourcePlaylist, key: &str
         levels.insert(0, parent.name.clone());
         above = parent.parent_id;
     }
-    let mut n = 1;
-    loop {
-        let file = write::crate_file_name(&levels.iter().map(String::as_str).collect::<Vec<_>>());
-        if !receipt.crates.iter().any(|(other, written)| other != key && written.file.eq_ignore_ascii_case(&file)) { return file; }
-        n += 1;
-        if let Some(name) = levels.last_mut() { *name = format!("{} ({n})", playlist.name.chars().take(50).collect::<String>()); }
-    }
+    levels
 }
 
-/// Whether the library on the stick, read as any other, lists every track and
-/// crate just written, and the files are there.
-fn reads_back(root: &Path, listings: &[Listing], crates: &[(String, Vec<String>)]) -> bool {
+/// `asked`, numbered when a crate of that name is there, whoever made it, or
+/// is another playlist's.
+fn free_crate(crates: &Path, asked: &str, receipt: &Receipt) -> String {
+    let taken: HashSet<String> = receipt.crates.values().map(|written| folded(&written.file)).collect();
+    let stem = asked.strip_suffix(".crate").unwrap_or(asked);
+    let mut n = 1;
+    let mut file = asked.to_owned();
+    while taken.contains(&folded(&file)) || crates.join(&file).symlink_metadata().is_ok() {
+        n += 1;
+        file = format!("{stem} ({n}).crate");
+    }
+    file
+}
+
+/// Whether the library reads as any other would, lists every track, and holds
+/// what was written, with the tracks' files there.
+fn reads_back(root: &Path, listings: &[Listing], written: &[(PathBuf, Vec<u8>)]) -> bool {
     let Ok(Some(found)) = library::read(root) else { return false };
     let known: HashSet<&str> = found.tracks.iter().map(|t| t.path.as_str()).collect();
     listings.iter().all(|l| known.contains(l.track.path.as_str()) && root.join(&l.track.path).is_file())
-        && crates.iter().all(|(file, paths)| {
-            let name = file.trim_end_matches(".crate").rsplit("%%").next().unwrap_or_default();
-            found.crates.iter().any(|c| c.name == name && c.tracks.starts_with(paths))
-        })
+        && written.iter().all(|(at, bytes)| std::fs::read(at).is_ok_and(|now| now == *bytes))
 }
 
 #[cfg(test)]
