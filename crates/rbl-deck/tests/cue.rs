@@ -253,3 +253,23 @@ fn a_stereo_open_without_the_wish_renders_the_master_as_before() {
     let worst = master.iter().zip(&reference).fold(0.0_f32, |worst, (a, b)| worst.max((a - b).abs()));
     assert!(worst < 1e-4, "the stereo master differed from the cue-bus one by {worst}");
 }
+
+#[test]
+fn the_filter_is_in_the_headphones_as_well_as_the_room() {
+    // Fully right, a steady level is all bass and nothing of it is left. The
+    // channel fader stays up, so the room can be checked too.
+    let mixer = rbl_deck::MixerSettings::default();
+    let settings = &mixer.channels[0];
+    settings.set_filter(f32::NAN);
+    assert!((settings.filter() - 0.5).abs() < f32::EPSILON, "a NaN is the knob at centre");
+    settings.set_filter(1.0);
+    let mut channel = rbl_deck::Channel::new(RATE);
+    let mut heard = [0.0_f32; 2];
+    for _ in 0..2 {
+        let mut room = vec![FLAT; SETTLE * 2];
+        let mut cue = vec![0.0_f32; SETTLE * 2];
+        channel.process(&mut room, settings, rbl_deck::Curve::Eq, 1.0, Some((&mut cue, true)));
+        heard = [peak(&room), peak(&cue)];
+    }
+    assert!(heard.iter().all(|level| *level < INAUDIBLE), "room and headphones: {heard:?}");
+}

@@ -12,6 +12,8 @@
 //! crossover's all-pass — without it the low band arrives phase-rotated
 //! against the other two and the sum dips where they meet.
 
+mod filter; // FLX: the FILTER knob
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::smooth::Smoothed;
@@ -102,6 +104,7 @@ pub struct ChannelSettings {
     /// Which of them are killed.
     kills: [AtomicBool; 3],
     level: AtomicU32, // FLX: the channel fader, 0 to 1 (f32 bits); the controller's, upstream has none
+    filter: AtomicU32, // FLX: the FILTER knob, 0 to 1 (f32 bits), centre at 0.5
 }
 
 impl Default for ChannelSettings {
@@ -115,6 +118,7 @@ impl Default for ChannelSettings {
             ],
             kills: [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)],
             level: AtomicU32::new(1.0_f32.to_bits()), // FLX: channel fader up
+            filter: AtomicU32::new(0.5_f32.to_bits()), // FLX: FILTER at centre, which is off
         }
     }
 }
@@ -173,6 +177,10 @@ impl ChannelSettings {
     pub fn set_level(&self, level: f32) { self.level.store((if level.is_finite() { level.clamp(0.0, 1.0) } else { 1.0 }).to_bits(), Ordering::Relaxed); } // FLX: channel fader
 
     pub fn level(&self) -> f32 { f32::from_bits(self.level.load(Ordering::Relaxed)) } // FLX: channel fader
+
+    pub fn set_filter(&self, position: f32) { self.filter.store((if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.5 }).to_bits(), Ordering::Relaxed); } // FLX: FILTER knob
+
+    pub fn filter(&self) -> f32 { f32::from_bits(self.filter.load(Ordering::Relaxed)) } // FLX: FILTER knob
 
     /// The gain each band is asking for, high to low.
     fn wanted(&self, curve: Curve) -> [f32; 3] {
@@ -418,6 +426,7 @@ pub struct Channel {
     trim: Smoothed,
     fader: Smoothed,
     pfl: Smoothed, // FLX: the cue tap's gain, so PFL ramps rather than clicks
+    filter: filter::Filter, // FLX: FILTER knob
 }
 
 impl Channel {
@@ -433,6 +442,7 @@ impl Channel {
             trim: Smoothed::new(1.0, rate),
             fader: Smoothed::new(1.0, rate),
             pfl: Smoothed::new(0.0, rate), // FLX: PFL off until the first tap asks
+            filter: filter::Filter::new(rate), // FLX: FILTER knob
         }
     }
 
@@ -448,6 +458,7 @@ impl Channel {
         let pfl_target = if matches!(tap, Some((_, true))) { 1.0 } else { 0.0 }; // FLX: PFL ramp
         for (n, frame) in out.chunks_exact_mut(2).enumerate() { // FLX: n indexes the cue tap
             let pfl = if tap.is_some() { self.pfl.step(pfl_target) } else { 0.0 }; // FLX: PFL ramp, idle without a cue pair
+            self.filter.step(settings.filter()); // FLX: FILTER knob
             let trim = self.trim.step(trim);
             let fader = self.fader.step(fader);
             let mut gains = [0.0_f32; 3];
@@ -463,6 +474,7 @@ impl Channel {
                 for (band, gain) in split.iter().zip(gains.iter()) {
                     sum += band * gain;
                 }
+                let sum = self.filter.run(side, sum); // FLX: FILTER, after the EQ and before the cue tap
                 if let Some(cue) = tap.as_mut().filter(|_| pfl > 0.0).and_then(|(tap, _)| tap.get_mut(n * 2 + side)) { *cue += sum * pfl; } // FLX: pre-fader cue tap
                 *sample = sum * fader;
             }

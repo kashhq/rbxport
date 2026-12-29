@@ -30,7 +30,7 @@ host emits `perform:event` and the bridge runs the upstream command.
 | TEMPO slider | fast | `set_tempo(ratio)` over the deck's range (`TempoRange`: ±6, ±10, ±16 %, WIDE), stepped by SHIFT + BEAT SYNC. Soft takeover: on connect, after every engine rebuild and on a range change the slider is inactive; it becomes active when its ratio lands within 0.001 of the deck's engine tempo or crosses it between two consecutive slider values. Never replayed onto a rebuilt engine |
 | TRIM, EQ ×3, channel fader | fast | `MixerSettings` channel: `set_trim`, `set_band`, fader |
 | Crossfader | fast | `MixerSettings::set_crossfade` |
-| FILTER | fast | needs a per-channel filter in the strip (not in upstream; our `FLX:` addition) |
+| FILTER | fast | `set_filter`: low-pass to the left, high-pass to the right, off at centre. After the EQ, before the headphone tap |
 | HEADPHONES MIX, channel CUE (PFL) | fast | the cue bus (ours, in `rbl-deck`) |
 | CUE | slow | `cue` on press, `cueRelease` (ours) on release: ends a preview as the key's keyup does |
 | BEAT SYNC / long / SHIFT | slow / slow / host | `sync` / `masterTempo` / next tempo range, on that deck's slider only; the screen's own range is separate view state |

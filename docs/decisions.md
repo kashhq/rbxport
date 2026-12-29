@@ -158,3 +158,13 @@ one each, so sharing it means editing both upstream components.
 Decision: `TempoRange` per deck in `route.rs`, with upstream's four steps, not
 Mixxx's (6/10/16/25 %) or BiteDJ's. A change re-arms soft takeover.
 Consequence: the screen does not show the controller's range; the log does.
+
+## 2026-12-28 — FILTER is two always-running filters behind one knob
+
+Why: a filter that starts cold, or turns from low-pass to high-pass, begins
+from the wrong state and thumps when the knob is thrown.
+Decision: `mixer/filter.rs` runs a low-pass and a high-pass on every frame and
+the knob fades one in; at centre the input is returned to the bit. A child
+module of `mixer`, so it shares upstream's private `flush`.
+Consequence: a small cost while the knob is at rest (`examples/stripcost.rs`).
+Corners, resonance and detent are [ASSUME], to be tuned by ear.

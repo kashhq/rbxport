@@ -101,6 +101,8 @@ pub enum FastOp {
     Tempo { deck: Deck, ratio: f32 },
     Trim { deck: Deck, gain: f32 },
     Band { deck: Deck, band: Band, position: f32 },
+    /// 0 is the low-pass closed, 1 the high-pass, 0.5 neither.
+    Filter { deck: Deck, position: f32 },
     /// The channel fader, 0 to 1.
     Level { deck: Deck, level: f32 },
     /// 0 is deck A alone, 1 is deck B alone.
@@ -138,7 +140,6 @@ pub enum Outcome {
 /// logged once per session at debug, so a log shows they arrived.
 #[derive(Debug, Clone, Copy)]
 enum Unhandled {
-    Filter,
     FxLevel,
     FxChannel,
     BeatFx,
@@ -148,7 +149,7 @@ enum Unhandled {
 }
 
 impl Unhandled {
-    const COUNT: usize = 7;
+    const COUNT: usize = 6;
 
     fn index(self) -> usize {
         self as usize
@@ -327,8 +328,8 @@ impl HostState {
                 if control == DeckControl::Tempo {
                     continue;
                 }
-                if let Some(op) = value.and_then(|value| deck_op(deck, control, value, state.tempo_range)) {
-                    ops.push(op);
+                if let Some(value) = value {
+                    ops.push(deck_op(deck, control, value, state.tempo_range));
                 }
             }
             if state.pfl {
@@ -402,8 +403,8 @@ pub fn tempo_ratio(value: u16, range: TempoRange) -> f32 {
     1.0 + at * if at < 0.0 { down } else { up }
 }
 
-fn deck_op(deck: Deck, control: DeckControl, value: u16, range: TempoRange) -> Option<FastOp> {
-    Some(match control {
+fn deck_op(deck: Deck, control: DeckControl, value: u16, range: TempoRange) -> FastOp {
+    match control {
         DeckControl::Tempo => FastOp::Tempo { deck, ratio: tempo_ratio(value, range) },
         // 0 to 2, unity at centre: the strip's trim is up to +6 dB.
         DeckControl::Trim => FastOp::Trim { deck, gain: unit(value) * 2.0 },
@@ -411,9 +412,8 @@ fn deck_op(deck: Deck, control: DeckControl, value: u16, range: TempoRange) -> O
         DeckControl::EqMid => FastOp::Band { deck, band: Band::Mid, position: unit(value) },
         DeckControl::EqLow => FastOp::Band { deck, band: Band::Low, position: unit(value) },
         DeckControl::ChannelFader => FastOp::Level { deck, level: unit(value) },
-        // The strip has no filter yet (design.md: an `FLX:` addition to come).
-        DeckControl::Filter => return None,
-    })
+        DeckControl::Filter => FastOp::Filter { deck, position: unit(value) },
+    }
 }
 
 /// The crossfader's raw 0 is its left end, deck 1 (flx4-midi §2.6), which is
@@ -438,15 +438,14 @@ pub fn decide(event: Event, state: &mut HostState, now: Instant) -> Outcome {
                 *slot = Some(value);
             }
             match deck_op(deck, control, value, state_deck.tempo_range) {
-                Some(FastOp::Tempo { ratio, .. }) if !pick_up(state_deck, deck, ratio) => Outcome::Ignore,
-                Some(op) => {
+                FastOp::Tempo { ratio, .. } if !pick_up(state_deck, deck, ratio) => Outcome::Ignore,
+                op => {
                     // The slider moved under a bend: the bend now returns here.
                     if let (FastOp::Tempo { ratio, .. }, Some(bend)) = (op, state_deck.bend.as_mut()) {
                         bend.base = ratio;
                     }
                     Outcome::Fast(op)
                 }
-                None => state.unhandled(Unhandled::Filter),
             }
         }
         Event::Global14 { control, value } => {
@@ -627,6 +626,11 @@ pub fn apply_fast(op: FastOp, engine: &Engine) {
                 channel.set_band(band, position);
             }
         }
+        FastOp::Filter { deck, position } => {
+            if let Some(channel) = engine.mixer().channels.get(index(deck)) {
+                channel.set_filter(position);
+            }
+        }
         FastOp::Level { deck, level } => {
             if let Some(channel) = engine.mixer().channels.get(index(deck)) {
                 channel.set_level(level);
@@ -740,7 +744,10 @@ mod tests {
         assert!(close(position, 0.5), "EQ centre was {position}");
         assert_eq!(op(&mut state, DeckControl::ChannelFader, 0), FastOp::Level { deck: Deck::A, level: 0.0 });
         assert_eq!(op(&mut state, DeckControl::ChannelFader, 0x3FFF), FastOp::Level { deck: Deck::A, level: 1.0 });
-        assert_eq!(run(&mut state, deck14(Deck::A, DeckControl::Filter, 0x1000)), Outcome::Ignore);
+        assert_eq!(op(&mut state, DeckControl::Filter, 0), FastOp::Filter { deck: Deck::A, position: 0.0 });
+        assert_eq!(op(&mut state, DeckControl::Filter, 0x3FFF), FastOp::Filter { deck: Deck::A, position: 1.0 });
+        let FastOp::Filter { position, .. } = op(&mut state, DeckControl::Filter, 0x2000) else { panic!() };
+        assert!(close(position, 0.5), "FILTER centre was {position}");
     }
 
     #[test]
@@ -941,13 +948,14 @@ mod tests {
         run(&mut state, deck14(Deck::A, DeckControl::ChannelFader, 0));
         run(&mut state, deck14(Deck::A, DeckControl::ChannelFader, 0x3FFF));
         run(&mut state, deck14(Deck::B, DeckControl::Tempo, 0x2000));
-        run(&mut state, deck14(Deck::B, DeckControl::Filter, 0x2000));
+        run(&mut state, deck14(Deck::B, DeckControl::Filter, 0));
         run(&mut state, button(Deck::B, Button::Pfl, false, true));
         run(&mut state, Event::Global14 { control: GlobalControl::Crossfader, value: 0 });
         assert_eq!(
             state.replay(),
             vec![
                 FastOp::Level { deck: Deck::A, level: 1.0 },
+                FastOp::Filter { deck: Deck::B, position: 0.0 },
                 FastOp::Pfl { deck: Deck::B, on: true },
                 FastOp::Crossfade(0.0),
             ]

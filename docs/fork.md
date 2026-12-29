@@ -25,6 +25,7 @@ need no marker; their paths are listed below.
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
 | `src/ipc/perform.ts` | The bridge's IPC, kept out of upstream's `Backend`. |
 | `crates/rbl-deck/src/cue.rs`, `crates/rbl-deck/tests/cue.rs` | The headphone bus and its tests. |
+| `crates/rbl-deck/src/mixer/filter.rs` | The FILTER knob's low-pass and high-pass. |
 | `src-tauri/src/fork.rs` | What the fork turns off in upstream's app: the update check. |
 | `docs/perform/` | Design notes and the controller references. |
 | `scripts/fork/` | `upstream.mjs`: `status` before a sync, `check` on every test run. |
@@ -47,6 +48,10 @@ marked. Add to this list in the same change as the edit.
   `ChannelSettings` a `level` (default 1.0) with `set_level`/`level`, and
   `Channel::process` multiplies it into the crossfader gain before
   smoothing, so it sits after the PFL tap. Tested in our `tests/cue.rs`.
+- The FILTER knob: `crates/rbl-deck/src/mixer.rs` (9) declares `mod filter`,
+  gives `ChannelSettings` a `filter` (default centre) with
+  `set_filter`/`filter`, and runs it in `Channel::process` between the EQ sum
+  and the PFL tap. The filter is ours, in `crates/rbl-deck/src/mixer/filter.rs`.
 - No self-update: `src-tauri/src/update.rs` (1), `ask_feed` calls
   `fork::refuse_update_check` before it contacts a feed. A test in `fork.rs`
   fails if a sync loses the line or adds another place that asks a feed.
@@ -80,8 +85,8 @@ marked. Add to this list in the same change as the edit.
     `write_output_channels`; `NullSink` passes `None`. A new upstream test
     that builds a `Render` closure needs a second `_` argument: it fails to
     compile without a textual conflict.
-  - `crates/rbl-deck/src/mixer.rs` (9 of its 14; the other 5 are the
-    channel fader above): `Channel::process` gains a pre-fader `tap`, the
+  - `crates/rbl-deck/src/mixer.rs` (9 of its 23; the others are the
+    channel fader and FILTER above): `Channel::process` gains a pre-fader `tap`, the
     cue pair plus the deck's PFL flag; post-EQ samples are added into it at
     a per-frame smoothed gain (`Channel::pfl`), so PFL ramps, not clicks.
   - `crates/rbl-deck/src/lib.rs` (19): `mod cue`, `CueSettings` export,
@@ -138,6 +143,10 @@ Sync at every upstream release. v1.9 to v1.14.1 in one go was 1,116 commits.
 
 ## Known gaps against upstream
 
+- The channel fader and FILTER have no control on screen. Unplug the
+  controller with one off its rest position and the deck stays that way until
+  it is plugged back in or the audio engine restarts. Resetting them instead
+  would bring a faded-out deck back at full level when a cable drops.
 - About > "Check for updates" ends in upstream's generic "Couldn't check for
   updates. Please try again.", though the check is off on purpose.
 - Upstream (v1.12+) hands MASTER to the other deck when the crossfader or a

@@ -26,12 +26,12 @@ first: GPL v2 as stated there, against rbxport's GPL-2.0-or-later.
 - SHIFT + BEAT SYNC steps the tempo range, in the screen's steps (6, 10, 16 %,
   WIDE) and not BiteDJ's (8, 10, 25, 50, 100 %).
 - LOOP IN blinks, 500 ms a phase, while it waits for OUT.
+- FILTER knobs, without BiteDJ's soft takeover (see the last section).
 
 ## Worth taking, cheapest first
 
 | BiteDJ | Ours today | What it needs |
 | --- | --- | --- |
-| FILTER knobs, with soft takeover | Knob decoded, does nothing | A filter per channel in the mixer strip |
 | Beat FX, LEFT/RIGHT stepping ⅛ to 4 beats | Not built | An effects engine, which rbxport has none of |
 
 Beat FX CH SELECT, when we get there: the middle position has no message of
@@ -41,7 +41,7 @@ flx4-midi §5.11.
 
 ## Different on purpose
 
-- BiteDJ puts trims, EQs and faders under soft takeover, because its on-screen
+- BiteDJ puts trims, EQs, FILTER and faders under soft takeover, because its on-screen
   controls and four decks can disagree with the hardware. Ours follow the
   hardware at once: two decks, one physical mixer.
 - It skips the position query while a deck plays, since the report would move
