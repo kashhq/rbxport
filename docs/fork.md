@@ -192,7 +192,7 @@ Sync at every upstream release. v1.9 to v1.14.1 in one go was 1,116 commits.
 
 | upstream | type | synced | upstream commit |
 | --- | --- | --- | --- |
-| https://github.com/chrisle/rbxport.git (`main`) | tracking | v1.14.1 (main 2026-12-23) | 54a81211c634cdeb2b263f94e4947c443046d513 |
+| https://github.com/chrisle/rbxport.git (`main`) | tracking | v1.15.0 (main 2026-12-30) | 33a1f55ee81284eb0eb0e5060b4ea3504c69df24 |
 
 - 2026-11-02: forked at upstream `main` b739d369 ("test: cover the fixed beat
   jumps' seek end to end", 2026-10-18). Upstream's `dev` branch is its
@@ -206,6 +206,8 @@ Sync at every upstream release. v1.9 to v1.14.1 in one go was 1,116 commits.
   - `sink.rs`: upstream split out `Taps` and `write_output_channels`; the cue
     bus now hangs off both, so the four `build` calls are upstream's again.
   - `rbl-deck/src/lib.rs`: a neighbouring import.
+- 2026-12-31: merged v1.15.0, 54a81211..33a1f55e (15 commits), whole, nothing
+  skipped, no conflicts.
 
 ## Known gaps against upstream
 
