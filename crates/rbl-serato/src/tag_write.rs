@@ -69,7 +69,7 @@ fn write_with(copy: &Path, cues: Option<&[Cue]>, grid: &[GridPoint], lock: bool)
         listed.extend(held);
         listed
     });
-    let existing = tags::raw(copy)?.0;
+    let ((existing, _), _) = tags::raw(copy)?;
     let entries = existing.as_deref().map(tags::entries).unwrap_or_default();
     // One that cannot be read is not rewritten just to lock the grid.
     let unreadable = existing.is_some() && entries.is_empty();

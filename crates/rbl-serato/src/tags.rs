@@ -117,7 +117,7 @@ impl Tags {
 /// Reads an audio file's Serato tags. A format Serato does not tag, or a
 /// file it never touched, answers with none.
 pub fn read(path: &Path) -> Result<Tags> {
-    let (markers, grid, duration_ms) = raw(path)?;
+    let ((markers, grid), duration_ms) = raw(path)?;
     let entries = markers.as_deref().map(entries).unwrap_or_default();
     Ok(Tags {
         cues: cues_in(&entries),
@@ -127,10 +127,10 @@ pub fn read(path: &Path) -> Result<Tags> {
     })
 }
 
-/// The content of the cue tag and the grid tag, and the file's length in ms.
-pub(crate) fn raw(path: &Path) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, u32)> {
+/// The tags' content, and the file's length in ms.
+pub(crate) fn raw(path: &Path) -> Result<(Raw, u32)> {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if !matches!(extension.as_str(), "mp3" | "wav" | "aif" | "aiff" | "flac" | "m4a" | "mp4") { return Ok((None, None, 0)); }
+    if !matches!(extension.as_str(), "mp3" | "wav" | "aif" | "aiff" | "flac" | "m4a" | "mp4") { return Ok(((None, None), 0)); }
     let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
     let options = ParseOptions::new().read_cover_art(false).parsing_mode(ParsingMode::Relaxed);
     let (markers, grid, length) = match extension.as_str() {
@@ -167,10 +167,11 @@ pub(crate) fn raw(path: &Path) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, u32)
             (of("markersv2"), of("beatgrid"), file.properties().duration())
         }
     };
-    Ok((markers, grid, u32::try_from(length.as_millis()).unwrap_or(0)))
+    Ok(((markers, grid), u32::try_from(length.as_millis()).unwrap_or(0)))
 }
 
-type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
+/// The content of the cue tag and of the grid tag.
+pub(crate) type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn id3(tag: Option<&Id3v2Tag>) -> Raw {
     let mut found: Raw = (None, None);
