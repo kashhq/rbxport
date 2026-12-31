@@ -17,7 +17,7 @@ import { shiftByGridBeats } from "@/lib/player";
 
 import type {
   AppErrorDto, Backend, JogImageState, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
-  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, RelatedCriterion, RowDto, SortKey,
+  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, Permission, PermissionAccess, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateProgress, RelocateReport, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, DeviceTrackSource, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
@@ -745,10 +745,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const colorNames: string[] = [...STOCK_COLOR_NAMES];
   const libraryColors = () => colorNames.map((name, i) => ({ id: i + 1, name }));
   const myTagCategories: { id: string; name: string; tags: { id: string; name: string }[] }[] = [
-    { id: "3", name: "Situation", tags: [{ id: "t-peak", name: "Peak" }, { id: "t-warm", name: "Warm-up" }] },
-    { id: "2", name: "Components", tags: [{ id: "t-synth", name: "Synth" }, { id: "t-vocal", name: "Vocal" }] },
+    { id: "3", name: "Situation", tags: [{ id: "4294967295", name: "Peak" }, { id: "102", name: "Warm-up" }] },
+    { id: "2", name: "Components", tags: [{ id: "103", name: "Synth" }, { id: "104", name: "Vocal" }] },
   ];
-  let nextMyTag = 0;
+  let nextMyTag = 104;
 
   /**
    * An add's or a reorder's Undo or Redo (#499): refused, as the real
@@ -1551,7 +1551,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const into = myTagCategories.find((c) => c.id === category);
       if (!into) throw new Error(`no My Tag category ${category}`);
       if (into.tags.length >= MY_TAG_LIMIT) throw new Error(`a My Tag category holds at most ${MY_TAG_LIMIT} tags`);
-      const made = { id: `t-new-${(nextMyTag += 1)}`, name: newMyTagName(into.tags.map((t) => t.name)) };
+      const made = { id: String(nextMyTag += 1), name: newMyTagName(into.tags.map((t) => t.name)) };
       into.tags.push(made);
       await bump();
       return { ...made };
@@ -2004,7 +2004,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       hotCueAutoLoad: true,
       publish: false,
       hasArtwork: false,
-      myTags: seed % 4 === 0 ? ["t-peak"] : [],
+      myTags: seed % 4 === 0 ? ["4294967295"] : [],
     };
     details.set(row.id, d);
     return d;
@@ -2475,11 +2475,14 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         }
         base.dateLabels = dateLabels;
         if (extraColumns.length === 0) return base;
-        return {
-          ...base,
-          extra: Object.fromEntries(extraColumns.flatMap((key) =>
-            extra?.[key] === undefined ? [] : [[key, extra[key]]])),
-        };
+        const fields = Object.fromEntries(extraColumns.flatMap((key) =>
+          extra?.[key] === undefined ? [] : [[key, extra[key]]]));
+        if (typeof fields.location === "string" && !row.id.startsWith("file:")) {
+          const shown = pathMappings.shown(fields.location);
+          fields.location = shown.path;
+          if (shown.mappedRoot) fields.locationMappedRoot = shown.mappedRoot;
+        }
+        return { ...base, extra: fields };
       };
       const folder = folderViews.get(viewId);
       if (folder) return wait(folder.slice(Math.max(0, offset), Math.max(0, offset) + len).map(project));
@@ -3287,6 +3290,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return () => problemListeners.delete(listener);
     },
     libraryProblem: () => wait<LibraryProblem | null>(problem),
+    // `?permissions` is a Mac that has not been asked; `?permissions=denied`
+    // answers Don't Allow for the network.
+    permissionsWanted: () => wait<Permission[]>(readFlagFromUrl("permissions") ? ["folders", "drives", "network"] : []),
+    requestPermission: (permission) => wait<PermissionAccess>(
+      permission === "network" && new URLSearchParams(location.search).get("permissions") === "denied" ? "denied" : "allowed"),
+    openPermissionSettings: () => wait(undefined),
     createLibrary: async () => {
       await wait(undefined);
       libraryFound();
@@ -4151,7 +4160,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (!row) return Promise.reject(new Error("That track is no longer in the library."));
       // A copy: the panel must not be able to edit the backend's own record.
       const detail = detailsOf(row);
-      return wait({ ...detail, dateCreatedLabel: formatShortDate(detail.dateCreated) });
+      return wait({ ...detail, ...pathMappings.shown(detail.path), dateCreatedLabel: formatShortDate(detail.dateCreated) });
     },
     trackPlaylists: (trackId) => {
       if (!ready) return notReady();

@@ -1,3 +1,4 @@
+import { randomUUID } from "@/compat/runtime";
 import { useLoadedTracks } from "@/store/useLoadedTracks";
 import type { LoadedTrack } from "@/ipc/types";
 import { ImportSkipsDialog } from "@/components/ImportSkipsDialog";
@@ -103,6 +104,7 @@ import { continuesFrom, playedToEnd, skipRowIndex, type ListPosition } from "@/l
 import { useAnalysis } from "@/store/useAnalysis";
 import type { AnalysisChoice } from "@/views/analysis/AnalysisDialog";
 import { autoAnalysisOffer, takeRemainingPages } from "@/lib/autoAnalysis";
+import { usePermissions } from "@/store/usePermissions";
 import type { LibraryQuestion } from "@/views/library/NewLibraryDialog";
 import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
@@ -144,6 +146,7 @@ const DuplicateTracksDialog = lazy(() => import("@/components/DuplicateTracksDia
 const FolderClashDialog = lazy(() => import("@/components/FolderClashDialog").then(m => ({ default: m.FolderClashDialog })));
 const DeviceImportCopyDialog = lazy(() => import("@/components/DeviceImportCopyDialog").then(m => ({ default: m.DeviceImportCopyDialog })));
 const AnalysisDialog = lazy(() => import("@/views/analysis/AnalysisDialog").then(m => ({ default: m.AnalysisDialog })));
+const PermissionsDialog = lazy(() => import("@/views/library/PermissionsDialog").then(m => ({ default: m.PermissionsDialog })));
 const NewLibraryDialog = lazy(() => import("@/views/library/NewLibraryDialog").then(m => ({ default: m.NewLibraryDialog })));
 const DevicePanel = lazy(() => import("@/views/devices/DevicePanel").then(m => ({ default: m.DevicePanel })));
 const InfoPanel = lazy(() => import("@/views/info/InfoPanel").then(m => ({ default: m.InfoPanel })));
@@ -303,6 +306,8 @@ function AppBody() {
   // What to ask when there is no library to load: none anywhere, or one
   // configured on a drive that is not connected.
   const [missingLibrary, setMissingLibrary] = useState<LibraryQuestion | null>(null);
+  // macOS's permissions, asked for before LINK or a library question needs one.
+  const permissions = usePermissions();
   /** File › Display All Missing Files: the Missing File Manager is open. */
   /** File › Display All Duplicated Files: the Duplicated File Manager is open. */
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
@@ -580,7 +585,7 @@ function AppBody() {
   const openSupport = useCallback(() => {
     void getBackend().then(backend => backend.openUrl("https://www.paypal.com/donate/?hosted_button_id=H6GGU8PHP8CJE")).catch(() => {});
   }, []);
-  const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs } = prefs.preferences;
+  const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs, rekordbox: rekordboxPrefs } = prefs.preferences;
   // Every write path reads this one flag: rekordbox holding the database,
   // or Library Protection in Preferences, refuse the same way.
   const backupJob = useBackupProgress();
@@ -760,7 +765,7 @@ function AppBody() {
     useCallback(() => {
       void getBackend().then((backend) => backend.reloadLibrary());
     }, []),
-    analysisPrefs,
+    prefs.preferences,
     analysisHeld,
   );
   // What is in flight out of the browser: a playlist takes the ids, a deck
@@ -1044,7 +1049,7 @@ function AppBody() {
   const autoStartLink = useCallback(() => setLinkOn(true), [setLinkOn]);
 
   useAutoJoinLink(
-    stickDefaults.autoJoinLink,
+    stickDefaults.autoJoinLink && permissions.settled,
     linkPeers,
     link,
     linkBusy,
@@ -1285,10 +1290,10 @@ function AppBody() {
       // belong to the information panel and arrive with the re-read.
       if (ROW_FIELDS.has(field)) showPending(id, { [field]: value });
       void runEdit(`${FIELD_LABEL[field]} saved.`, (b) =>
-        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, analysis: analysisPrefs }, field)),
+        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, rekordbox: rekordboxPrefs }, field)),
       );
     },
-    [runEdit, showPending, refuseLoose, analysisPrefs, advancedPrefs],
+    [runEdit, showPending, refuseLoose, rekordboxPrefs, advancedPrefs],
   );
 
   // Tracks a playlist already holds: left out, added again, or asked about
@@ -1365,7 +1370,7 @@ function AppBody() {
           let added = 0;
           let processed = 0;
           // Every slice of this add is one step of Edit › Undo (#499).
-          const transaction = crypto.randomUUID();
+          const transaction = randomUUID();
           try {
             for (const slice of slices(trackIds, ADD_SLICE)) {
               if (signal.aborted) break;
@@ -1495,7 +1500,7 @@ function AppBody() {
             let processed = 0;
             // Every slice of this add is one step of Edit › Undo (#499); the
             // import before it is not in the history.
-            const transaction = crypto.randomUUID();
+            const transaction = randomUUID();
             for (const slice of slices(toAdd, ADD_SLICE)) {
               if (signal.aborted || allowDuplicates === null) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);
@@ -4219,7 +4224,13 @@ function AppBody() {
           onError={(error) => refuse(error instanceof Error ? t(error.message) : t("That folder could not be found."))}
         />
       ) : null}
-      {missingLibrary !== null ? (
+      {permissions.wanted.length > 0 ? (
+        <Suspense fallback={null}><PermissionsDialog wanted={permissions.wanted}
+          onRequest={async (permission) => (await getBackend()).requestPermission(permission)}
+          onOpenSettings={async (permission) => (await getBackend()).openPermissionSettings(permission)}
+          onDone={permissions.finish} /></Suspense>
+      ) : null}
+      {missingLibrary !== null && permissions.settled ? (
         <NewLibraryDialog key={missingLibrary.kind} problem={missingLibrary}
           // The command schedules loading. The ready or problem event owns
           // the dialog after that, regardless of when the command replies.
