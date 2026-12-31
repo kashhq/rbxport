@@ -284,4 +284,7 @@ Decision: write the grid locked. Compare cues and grid with what was written,
 not the file, and update a copy Serato has touched in place.
 Consequence: adjusting a grid in Serato takes unlocking it first. Such a copy
 does not get other changes to the source file. Receipts from version 1 have no
-marks, so a grid that differs there is taken for Serato's analysis.
+marks: an unlocked grid that differs there is taken for Serato's analysis, and
+a cue moved or removed in the collection since looks like the user's own cues,
+which stay. A new master put in place of the source does not replace the audio
+of a copy Serato has touched.

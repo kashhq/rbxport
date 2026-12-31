@@ -355,15 +355,55 @@ fn cues_and_grid_set_in_serato_stay_each_on_its_own() {
     }
 }
 
+fn as_version_1(rig: &Rig) {
+    let mut receipt = Receipt::load(rig.stick.path()).unwrap();
+    for copied in receipt.tracks.values_mut() { (copied.cues, copied.grid, copied.recipe) = (Vec::new(), Vec::new(), "version 1".into()); }
+    receipt.save(rig.stick.path()).unwrap();
+}
+
+/// The grid tag with nothing locked, as Serato's analysis leaves it.
+fn unlock(rig: &Rig) {
+    let copy = rig.copy("a.wav");
+    let there = tags::read(&copy).unwrap();
+    tag_write::write_unlocked(&copy, &there.cues, &there.grid).unwrap();
+    assert!(!tags::read(&copy).unwrap().locked);
+}
+
+#[test]
+fn a_version_1_copy_takes_new_cues_and_keeps_a_grid_the_user_locked() {
+    let mut rig = Rig::new();
+    rig.export().unwrap();
+    analyse(&rig, Some(0.3));
+    as_version_1(&rig);
+    rig.tracks[0].cues.as_mut().unwrap().push(cue(2, 900, Some(1_400)));
+    assert_eq!(rig.export().unwrap().kept_existing, 0);
+    let now = tags::read(&rig.copy("a.wav")).unwrap();
+    assert!(now.cues.iter().any(|c| c.end_ms == Some(1_400)), "a loop added since arrives");
+    assert!((now.grid[0].seconds - 0.3).abs() < 0.001, "locked, so not Serato's analysis");
+}
+
+#[test]
+fn a_grid_made_later_replaces_serato_s_guess() {
+    let mut rig = Rig::new();
+    let grid = rig.tracks[0].analysis_source.take();
+    rig.export().unwrap();
+    analyse(&rig, Some(0.3));
+    unlock(&rig);
+    rig.export().unwrap();
+    rig.tracks[0].analysis_source = grid;
+    rig.export().unwrap();
+    let now = tags::read(&rig.copy("a.wav")).unwrap();
+    assert!(now.locked && (now.grid[0].seconds - 0.1).abs() < 0.001, "{now:?}");
+}
+
 #[test]
 fn a_copy_from_before_grids_were_locked_gets_ours_back() {
     let rig = Rig::new();
     rig.export().unwrap();
     let grid = tags::read(&rig.copy("a.wav")).unwrap().grid;
     analyse(&rig, Some(0.3));
-    let mut receipt = Receipt::load(rig.stick.path()).unwrap();
-    for copied in receipt.tracks.values_mut() { (copied.cues, copied.grid, copied.recipe) = (Vec::new(), Vec::new(), "version 1".into()); }
-    receipt.save(rig.stick.path()).unwrap();
+    unlock(&rig);
+    as_version_1(&rig);
     assert_eq!(rig.export().unwrap().kept_existing, 0);
     let now = tags::read(&rig.copy("a.wav")).unwrap();
     assert!(now.locked && analysed(&rig));

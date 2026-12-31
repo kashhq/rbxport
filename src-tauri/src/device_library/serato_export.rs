@@ -465,10 +465,14 @@ fn retag(
     // Another recording: these cues would not fit the one that is there.
     if there.duration_ms.abs_diff(wanted.duration_ms) > 100 { return Ok(left()); }
     let (new_cues, new_grid) = (cue_mark(&wanted.cues), grid_mark(&wanted.grid));
-    let keep_cues = its_cues != new_cues && !copied.cues.contains(&its_cues);
-    // Version 1 did not lock the grid, nor record it: one that differs is
-    // Serato's analysis.
-    let keep_grid = its_grid != new_grid && !copied.grid.is_empty() && !copied.grid.contains(&its_grid);
+    // Version 1 did not record the cues. When all that are there are wanted
+    // too, writing the wanted ones loses none.
+    let all_wanted = copied.cues.is_empty() && there.cues.iter().all(|cue| wanted.cues.iter().any(|new| cue_mark(std::slice::from_ref(new)) == cue_mark(std::slice::from_ref(cue))));
+    let keep_cues = its_cues != new_cues && !copied.cues.contains(&its_cues) && !all_wanted;
+    // Nor the grid, which it left unlocked. Then, and where the copy was given
+    // no grid, one that is not locked is Serato's analysis.
+    let given_none = copied.grid.is_empty() || copied.grid.contains(&grid_mark(&[]));
+    let keep_grid = its_grid != new_grid && !copied.grid.contains(&its_grid) && (!given_none || there.locked);
     let tagged = temporary(&at)?;
     let grid = if keep_grid || (its_grid == new_grid && there.locked) { &[] } else { grid };
     if let Err(error) = tag_write::write(&tagged, (!keep_cues && its_cues != new_cues).then_some(&wanted.cues), grid) {
@@ -487,6 +491,8 @@ fn retag(
         receipt.tracks.insert(key.to_owned(), Copied { size: meta.len(), modified: modified(&meta), was: None, ..new });
         return Ok(Placed { step: if keep_cues { Step::Edited } else { Step::Same }, ..left() });
     }
+    // Serato may have been opened since the export began.
+    if hash_file(&at)? != now { return Ok(left()); }
     swap(root, key, &tagged, true, new, Some(copied), receipt)?;
     Ok(Placed { step: Step::Updated, refresh: if keep_grid { Refresh::Nothing } else { Refresh::Grid }, locked: !keep_grid && !wanted.grid.is_empty(), ..left() })
 }

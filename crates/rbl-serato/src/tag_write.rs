@@ -50,6 +50,18 @@ pub fn is_taggable(path: &Path) -> bool {
 /// the file has, as does everything else Serato keeps beside them. Reads them
 /// back before it answers.
 pub fn write(copy: &Path, cues: Option<&[Cue]>, grid: &[GridPoint]) -> Result<()> {
+    write_with(copy, cues, grid, true)
+}
+
+/// As Serato's analysis leaves a file, for tests.
+#[doc(hidden)]
+pub fn write_unlocked(copy: &Path, cues: &[Cue], grid: &[GridPoint]) -> Result<()> {
+    write_with(copy, Some(cues), grid, false)
+}
+
+/// `lock` is what the lock becomes along with a grid.
+fn write_with(copy: &Path, cues: Option<&[Cue]>, grid: &[GridPoint], lock: bool) -> Result<()> {
+    let lock = (!grid.is_empty()).then_some(lock);
     if !is_taggable(copy) || (cues.is_none() && grid.is_empty()) { return Ok(()); }
     // Cues first, then loops, as Serato lists them.
     let listed = cues.map(|cues| {
@@ -61,7 +73,7 @@ pub fn write(copy: &Path, cues: Option<&[Cue]>, grid: &[GridPoint]) -> Result<()
     let entries = existing.as_deref().map(tags::entries).unwrap_or_default();
     // One that cannot be read is not rewritten just to lock the grid.
     let unreadable = existing.is_some() && entries.is_empty();
-    let markers = (cues.is_some() || !unreadable).then(|| markers(entries, listed.as_deref(), !grid.is_empty()));
+    let markers = (cues.is_some() || !unreadable).then(|| markers(entries, listed.as_deref(), lock));
     let beatgrid = (!grid.is_empty()).then(|| beatgrid(grid));
     let (markers, beatgrid) = (markers.as_deref(), beatgrid.as_deref());
     let mut file = std::io::BufReader::new(std::fs::File::open(copy)?);
@@ -90,7 +102,7 @@ pub fn write(copy: &Path, cues: Option<&[Cue]>, grid: &[GridPoint]) -> Result<()
     let found = tags::read(copy)?;
     let near = |a: &GridPoint, b: &GridPoint| (a.seconds - b.seconds).abs() < 0.001 && (a.bpm - b.bpm).abs() < 0.01 && a.beats == b.beats;
     let same_grid = found.grid.len() == grid.len() && found.grid.iter().zip(grid).all(|(a, b)| near(a, b));
-    if listed.is_some_and(|listed| found.cues != listed) || (!grid.is_empty() && (!same_grid || markers.is_some() && !found.locked)) {
+    if listed.is_some_and(|listed| found.cues != listed) || (!grid.is_empty() && (!same_grid || markers.is_some() && Some(found.locked) != lock)) {
         return Err(Error::Damaged("the tags did not read back as written"));
     }
     Ok(())
@@ -186,8 +198,8 @@ fn wrap(name: &str, content: &[u8]) -> String {
 }
 
 /// The cue tag from its present entries, with `cues` in place of its own when
-/// there are any to put, and the grid's lock on when `lock` is set.
-fn markers(present: Vec<(Vec<u8>, Vec<u8>)>, cues: Option<&[Cue]>, lock: bool) -> Vec<u8> {
+/// there are any to put, and the grid's lock as it was unless `lock` says.
+fn markers(present: Vec<(Vec<u8>, Vec<u8>)>, cues: Option<&[Cue]>, lock: Option<bool>) -> Vec<u8> {
     let entry = |kind: &[u8], data: &[u8]| [kind, &[0], &u32::try_from(data.len()).unwrap_or(0).to_be_bytes(), data].concat();
     let mut plain = vec![1, 1];
     if !present.iter().any(|(kind, _)| kind == b"COLOR") { plain.extend(entry(b"COLOR", &[0, 0xFF, 0xFF, 0xFF])); }
@@ -210,7 +222,7 @@ fn markers(present: Vec<(Vec<u8>, Vec<u8>)>, cues: Option<&[Cue]>, lock: bool) -
         });
     }
     plain.extend(after);
-    plain.extend(entry(BPM_LOCK, if lock { &[1] } else { &locked }));
+    plain.extend(entry(BPM_LOCK, &lock.map_or(locked, |lock| vec![u8::from(lock)])));
     plain.push(0);
     let mut content = [&[1, 1][..], &lines(&plain)].concat();
     content.resize(content.len().max(MARKERS_LENGTH - 1) + 1, 0);
@@ -340,13 +352,13 @@ mod tests {
         let cue = |index| Cue { index, start_ms: 5, end_ms: None, rgb: [0xCC, 0, 0], name: "x".into() };
         let present = |lock: u8| vec![(b"COLOR".to_vec(), vec![0, 1, 2, 3]), (b"CUE".to_vec(), vec![0; 13]), (b"FLIP".to_vec(), vec![7; 9]), (BPM_LOCK.to_vec(), vec![lock])];
         let kinds = |content: &[u8]| tags::entries(content).into_iter().map(|(kind, data)| (String::from_utf8(kind).unwrap(), data)).collect::<Vec<_>>();
-        let new = kinds(&markers(present(0), Some(&[cue(1), cue(2)]), true));
+        let new = kinds(&markers(present(0), Some(&[cue(1), cue(2)]), Some(true)));
         assert_eq!(new.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["COLOR", "CUE", "CUE", "FLIP", "BPMLOCK"]);
         assert_eq!((&new[0].1, &new[3].1, &new[4].1), (&vec![0, 1, 2, 3], &vec![7; 9], &vec![1]));
         // Only locking keeps its cues; only cues keeps its lock.
-        assert_eq!(kinds(&markers(present(0), None, true)).iter().filter(|(kind, _)| kind == "CUE").count(), 1);
-        assert_eq!(kinds(&markers(present(1), Some(&[]), false)).last().unwrap().1, [1]);
-        assert_eq!(kinds(&markers(Vec::new(), None, true)).len(), 2);
+        assert_eq!(kinds(&markers(present(0), None, Some(true))).iter().filter(|(kind, _)| kind == "CUE").count(), 1);
+        assert_eq!(kinds(&markers(present(1), Some(&[]), None)).last().unwrap().1, [1]);
+        assert_eq!(kinds(&markers(Vec::new(), None, Some(true))).len(), 2);
     }
 
     #[test]
