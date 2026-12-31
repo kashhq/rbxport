@@ -337,7 +337,13 @@ fn cues_and_grid_set_in_serato_stay_each_on_its_own() {
     let mut rig = Rig::new();
     rig.export().unwrap();
     let mine = [Cue { index: 5, start_ms: 42, end_ms: None, rgb: [0xCC, 0, 0], name: "Mine".into() }];
+    let copied = std::fs::metadata(rig.copy("a.wav")).unwrap().modified().unwrap();
     tag_write::write(&rig.copy("a.wav"), Some(&mine), &[]).unwrap();
+    // The size can stay the same, so only the time tells; nobody edits a copy
+    // in the second it was made.
+    let edited = std::fs::File::options().write(true).open(rig.copy("a.wav")).unwrap();
+    edited.set_modified(copied + std::time::Duration::from_secs(10)).unwrap();
+    drop(edited);
     for _ in 0..2 { assert_eq!(rig.export().unwrap().kept_existing, 1, "said each time"); }
     rig.tracks[0].cues.as_mut().unwrap()[0].time_ms += 1;
     rig.export().unwrap();
