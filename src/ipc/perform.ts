@@ -2,7 +2,7 @@
  * The controller host's IPC: `perform_status`, `perform_leds`,
  * `perform_resync` and the `perform:event` stream (see `src/perform/types.ts` for the contract),
  * `stick_cue_edit`, the cue edits on a USB track, and
- * `export_playlist_to_serato`, Export Playlist for Serato.
+ * `export_playlist_to_serato` and `export_tracks_to_serato`, the Serato exports.
  *
  * Kept out of the `Backend` interface on purpose: this is the fork's surface
  * (`docs/fork.md`), and adding it to `Backend` would mean editing upstream's
@@ -54,6 +54,13 @@ export async function exportPlaylistToSerato(playlist: string, destination: stri
   if (!isTauri) throw new Error("A Serato export can only be written in the desktop app.");
   const invoke = await tauriInvoke();
   return invoke<ExportReport>("export_playlist_to_serato", { playlist, destination });
+}
+
+/** Used by: `src/perform/seratoExport.ts`. Reports as upstream's `exportTracksToDevice` does. */
+export async function exportTracksToSerato(tracks: readonly string[], destination: string): Promise<ExportReport> {
+  if (!isTauri) throw new Error("A Serato export can only be written in the desktop app.");
+  const invoke = await tauriInvoke();
+  return invoke<ExportReport>("export_tracks_to_serato", { tracks, destination });
 }
 
 /** Resolves to the unsubscribe once the listener is in place. */

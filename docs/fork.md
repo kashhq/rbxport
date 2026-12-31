@@ -23,7 +23,7 @@ need no marker; their paths are listed below.
 | `crates/rbl-controller/` | Tauri-free controller logic: MIDI bytes ⇄ typed events, LED model, per-controller maps (FLX4 first). |
 | `crates/rbl-serato/` | Reads and writes a Serato library and the tags in its files. Tauri-free. |
 | `src-tauri/src/device_library/serato.rs`, `src-tauri/src/device_library/serato_receipt.rs`, `src-tauri/src/device_library/serato_tests.rs` | Serato in the Devices tree: rows, cues, grid, an in-memory waveform, and import. |
-| `src-tauri/src/device_library/serato_export.rs`, `src-tauri/src/device_library/serato_export_tests.rs` | Export Playlist for Serato: tagged copies, crates and the library on the stick. |
+| `src-tauri/src/device_library/serato_export.rs`, `src-tauri/src/device_library/serato_export_tests.rs` | Export Playlist and Export Track for Serato: tagged copies, crates and the library on the stick. |
 | `src-tauri/src/perform/` | The app side: device discovery and hot-plug, the MIDI thread, the fast path into `rbl-deck`, the slow path (events to the UI), LED feedback. |
 | `src/perform/` | The UI side: the bridge that turns controller events into `runCommand` calls and reports deck state back for LEDs. |
 | `e2e/perform-mode.spec.ts` | LIBRARY / PERFORM in a real browser. |
@@ -126,10 +126,14 @@ marked. Add to this list in the same change as the edit.
   - `src-tauri/Cargo.toml` (1): the `rbl-serato` dependency.
   - Export: `src-tauri/src/commands.rs` (1), `mod serato_export`, a child module
     so it can use the private export reservation and selection;
-    `src-tauri/src/lib.rs` (1), its command; `crates/rbl-db/src/lib.rs` (1),
-    `process_running` is `pub`; `src/app/App.tsx` (9), each stick listed again
-    in the playlist menus for Serato, and `writeToDevice`'s `serato` option;
-    `src/app/App.exportPlaylist.test.tsx` (1) expects that second listing.
+    `src-tauri/src/lib.rs` (2), its commands; `crates/rbl-db/src/lib.rs` (1),
+    `process_running` is `pub`; `src/app/App.tsx` (18), each stick listed in the
+    export menus for rekordbox, for Serato and for both, and `writeToDevice` and
+    `exportTrackTo` run `exportSteps` around upstream's call. The body of the
+    loop in `exportTrackTo` keeps upstream's indentation, so it still merges.
+    `src/app/App.exportPlaylist.test.tsx`, `e2e/context-menu.spec.ts`,
+    `e2e/export-menu-error-retention.spec.ts` and
+    `e2e/playlist-migration.spec.ts` (4 lines in all) expect the names with a format.
   - `src/ipc/types.ts` (1) and `src/lib/deviceLibrary.ts` (6): the format, its
     node ids and name, and its place directly under the stick.
 - `e2e/cue-control-routing.spec.ts`: upstream expects a USB track's cues to be

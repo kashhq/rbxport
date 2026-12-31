@@ -139,7 +139,7 @@ for (const [kind, outcome] of [
       : page.locator('nav[data-browser-side="main"] [role="treeitem"][data-kind="playlist"]').first();
     await target.click({ button: "right" });
     await page.getByRole("menuitem", { name: kind === "track" ? "Export Track" : "Export Playlist", exact: true }).hover();
-    await page.getByRole("menuitem", { name: "TEST", exact: true }).click();
+    await page.getByRole("menuitem", { name: "TEST (rekordbox)", exact: true }).click(); // FLX: names the format
     const review = page.getByRole("dialog", { name: "Review playlists on TEST", exact: true });
     await expect(review.getByText("Sets / Friday")).toBeVisible();
     expect(await calls(page)).toEqual([]);

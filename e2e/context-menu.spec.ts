@@ -154,9 +154,9 @@ test("Export Playlist lists the connected sticks and writes to the one chosen", 
   // has two sticks.
   const menu = await openTreeMenu(page);
   await menu.getByRole("menuitem", { name: "Export Playlist" }).hover();
-  const sticks = page.getByRole("menuitem", { name: "DJ STICK", exact: true });
+  const sticks = page.getByRole("menuitem", { name: "DJ STICK (rekordbox)", exact: true }); // FLX: names the format
   await expect(sticks).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "TEST", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "TEST (rekordbox)", exact: true })).toBeVisible(); // FLX: names the format
   await sticks.click();
   await expect(page.getByRole("contentinfo")).toContainText(/DJ STICK: Updated \d+ tracks/);
 });

@@ -265,3 +265,13 @@ deletes, and never replaces a copy changed on the stick since. Built before a
 stick was tried in real Serato, because the owner asked for it next.
 Consequence: a stick for both apps holds the music twice. Try one in Serato
 before relying on it at a gig.
+
+## 2026-12-31 — An export names its format, and both is a separate choice
+
+Why (owner): a menu entry that only says "Lexar" does not say what it writes,
+and Export Track had no Serato choice at all.
+Decision: every export menu offers rekordbox, Serato, or both. One format is
+the normal case; both asks first, because it stores the music twice. Sharing
+one copy is not possible: Serato's cues live in the file, and a rekordbox stick
+relies on its files matching what its library recorded.
+Consequence: upstream tests that pick a stick by its bare name need the format.

@@ -268,3 +268,21 @@ fn a_receipt_cannot_name_a_file_outside_our_folder() {
     let loaded = Receipt::load(rig.stick.path()).unwrap();
     assert_eq!((loaded.tracks.len(), loaded.crates.len()), (1, 0));
 }
+
+#[test]
+fn tracks_alone_join_the_library_in_no_crate() {
+    let rig = Rig::new();
+    let export = || export(rig.stick.path(), &rig.tracks, &[], 9, &|| Ok(()), &|| false, &mut |_, _| {}).unwrap();
+    assert_eq!(counts(&export()), (2, 0, 0, 0, true));
+    assert_eq!(rig.library().tracks.len(), 2);
+    assert_eq!(std::fs::read_dir(rig.stick.path().join(CRATES)).unwrap().count(), 0);
+    let again = export();
+    assert!(again.up_to_date);
+
+    // The database there now is ours, not one that was found on the stick.
+    let mut rig = rig;
+    rig.tracks[0].id = 3;
+    assert_eq!(rig.export().unwrap().playlists_added, 1);
+    assert!(!rig.stick.path().join("_Serato_/database V2.before-rbxport").exists());
+    assert_eq!(rig.library().tracks.len(), 3);
+}

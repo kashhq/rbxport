@@ -56,7 +56,12 @@ not say which collection track it is.
 
 ## Export
 
-Export Playlist lists each stick a second time as "NAME (Serato)". It writes:
+Export Playlist, Export Folder and Export Track list each stick three times:
+"NAME (rekordbox)", "NAME (Serato)" and "NAME (rekordbox + Serato)". The last
+runs both exports, Serato's first because it refuses while Serato is open, and
+warns before it starts that the music goes on the stick twice. Tracks exported
+on their own join the stick's Serato library in no crate. A track or playlist
+dragged onto a stick is exported for rekordbox only. The Serato export writes:
 
 - `Serato Music/<artist>/<album>/`: copies of the tracks, tagged with hot cues
   A to H, hot loops as saved loops, and the grid. They are apart from the

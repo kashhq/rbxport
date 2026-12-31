@@ -1,5 +1,5 @@
-//! Export Playlist for Serato: copies of a playlist's tracks with their hot
-//! cues, loops and grid in Serato's own tags, and a crate that lists them.
+//! Export Playlist and Export Track for Serato: copies of the tracks with their
+//! hot cues, loops and grid in Serato's own tags, and a crate for a playlist.
 //!
 //! Everything goes beside what the stick holds. The copies have a folder of
 //! their own, so a rekordbox sync of the same stick never touches them, and
@@ -66,6 +66,10 @@ struct CrateWritten {
 struct Receipt {
     tracks: BTreeMap<String, Copied>,
     crates: BTreeMap<String, CrateWritten>,
+    /// The stick's database has this app's tracks in it, so it is no longer
+    /// "as first found". A receipt from before this field has a crate instead.
+    #[serde(default)]
+    listed: bool,
 }
 
 impl Receipt {
@@ -114,23 +118,57 @@ fn folded(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
-/// Export Playlist for Serato: `playlist` is what `export_playlist` takes.
+/// What an export was asked for.
+enum Asked {
+    /// What `export_playlist` takes.
+    Playlist(String),
+    /// Content ids, listed in no crate.
+    Tracks(Vec<String>),
+}
+
+/// Export Playlist for Serato.
 #[tauri::command]
 pub async fn export_playlist_to_serato<R: tauri::Runtime>(
     app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, playlist: String, destination: String,
 ) -> AppResult<ExportReportDto> {
+    run(app, &state, "export_playlist_to_serato", Asked::Playlist(playlist), destination).await
+}
+
+/// Export Track for Serato: the tracks join the stick's library, in no crate.
+#[tauri::command]
+pub async fn export_tracks_to_serato<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, tracks: Vec<String>, destination: String,
+) -> AppResult<ExportReportDto> {
+    run(app, &state, "export_tracks_to_serato", Asked::Tracks(tracks), destination).await
+}
+
+fn select(state: &AppState, library: &rbl_index::Library, share: &Path, asked: Asked) -> AppResult<ExportSelection> {
+    let (mut playlists, mut histories, mut loose) = (Vec::new(), Vec::new(), Vec::new());
+    match asked {
+        Asked::Playlist(playlist) => match playlist.strip_prefix(HISTORY_EXPORT_PREFIX) {
+            Some(id) => histories.push(id.parse().map_err(|_| AppError::new(ErrorKind::NotFound, "That history is not in the library."))?),
+            None => playlists.push(playlist),
+        },
+        Asked::Tracks(tracks) => loose.extend(tracks.iter().filter_map(|id| id.parse::<u64>().ok())),
+    }
+    let selection = ExportSelection::from_sources(state, library, share, &playlists, &histories, &loose, false)?;
+    // Ids the library does not know are left out without a word.
+    if selection.tracks.is_empty() && selection.playlists.is_empty() { return Err(AppError::new(ErrorKind::NotFound, "Those tracks are not in the library.")); }
+    Ok(selection)
+}
+
+async fn run<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>, state: &Arc<AppState>, command: &'static str, asked: Asked, destination: String,
+) -> AppResult<ExportReportDto> {
     let library = state.library()?;
     let share = state.share_root();
-    let state = Arc::clone(&state);
+    let state = Arc::clone(state);
     let done = app.clone();
-    let report = blocking("export_playlist_to_serato", move || {
+    let report = blocking(command, move || {
         if is_serato_running() { return Err(AppError::new(ErrorKind::ReadOnly, "Quit Serato before exporting to this USB.")); }
         let root = Path::new(&destination);
         let reservation = reserve_export(&app, root, None)?;
-        let history = playlist.strip_prefix(HISTORY_EXPORT_PREFIX).map(str::parse::<u64>).transpose()
-            .map_err(|_| AppError::new(ErrorKind::NotFound, "That history is not in the library."))?;
-        let playlists = if history.is_some() { Vec::new() } else { vec![playlist] };
-        let selection = ExportSelection::from_sources(&state, &library, &share, &playlists, history.as_slice(), &[], false)?;
+        let selection = select(&state, &library, &share, asked)?;
         let result = export(root, &selection.tracks, &selection.playlists, selection.sync.db_id, &|| reservation.check(root), &is_serato_running, &mut |at, title| {
             // From here on it is seconds, and stopping would leave it half listed.
             if at == selection.tracks.len() { set_export_stage(&app, root, "writing"); } else { progress(&reservation, "copying", at, selection.tracks.len(), title); }
@@ -138,10 +176,10 @@ pub async fn export_playlist_to_serato<R: tauri::Runtime>(
         match &result {
             Ok(report) => {
                 progress(&reservation, "done", selection.tracks.len(), selection.tracks.len(), "");
-                tracing::info!(device = %root.display(), tracks = report.tracks, added = report.tracks_added, updated = report.tracks_updated, kept = report.kept_existing, failed = report.failed.len(), "exported a playlist for Serato");
+                tracing::info!(command, device = %root.display(), tracks = report.tracks, added = report.tracks_added, updated = report.tracks_updated, kept = report.kept_existing, failed = report.failed.len(), "exported for Serato");
             }
             Err(error) => {
-                tracing::warn!(device = %root.display(), %error, detail = error.detail.as_deref().unwrap_or(""), "the Serato export stopped");
+                tracing::warn!(command, device = %root.display(), %error, detail = error.detail.as_deref().unwrap_or(""), "the Serato export stopped");
                 // A cancelled one says so when the reservation ends.
                 if error.kind != ErrorKind::Cancelled { set_export_failure(&app, root, error.message.clone()); }
             }
@@ -418,9 +456,10 @@ fn write_library(
     if changed {
         // Serato's own, as it was before this app first added to it.
         let backup = root.join("_Serato_/database V2.before-rbxport");
-        if let Some(before) = existing.filter(|_| receipt.crates.is_empty() && !backup.exists()) { write_file(&backup, &before)?; }
+        if let Some(before) = existing.filter(|_| !receipt.listed && receipt.crates.is_empty() && !backup.exists()) { write_file(&backup, &before)?; }
         write_file(&database, &new)?;
     }
+    receipt.listed = true;
     let mut written = vec![(database, new)];
 
     for playlist in playlists {

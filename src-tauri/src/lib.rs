@@ -863,6 +863,7 @@ pub fn run() {
             perform::perform_status, perform::perform_leds, perform::perform_resync, // FLX: the controller host's commands
             grid::stick_cues::stick_cue_edit, // FLX: cue edits on a stick
             commands::serato_export::export_playlist_to_serato, // FLX: Export Playlist for Serato
+            commands::serato_export::export_tracks_to_serato, // FLX: Export Track for Serato
         ])
         .build(context);
 
