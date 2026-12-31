@@ -66,7 +66,11 @@ export interface RowDto {
    * Attribute column. Sent only when true.
    */
   missing?: boolean;
-  /** Extra database fields requested for visible browser columns. */
+  /**
+   * Extra database fields requested for visible browser columns. With
+   * `location` comes `locationMappedRoot`, the start of it that a path
+   * mapping put there, only when one did.
+   */
   extra?: Record<string, string | number | boolean | null>;
   /** Selected Devices database row; Explorer and collection rows omit this. */
   deviceSource?: DeviceTrackSource;
@@ -185,6 +189,11 @@ export interface TreeNode {
   deviceAccess?: "editable" | "review" | "diagnostic";
   deviceEditRevision?: string;
 }
+
+/** A group of macOS privacy permissions asked for on the first launch. */
+export type Permission = "folders" | "drives" | "network";
+/** `unknown`: there was nothing to ask with, such as no network connection. */
+export type PermissionAccess = "allowed" | "denied" | "unknown";
 
 /** Why the library did not load at startup. */
 export type LibraryProblem =
@@ -400,6 +409,13 @@ export interface Backend {
    * up before the window has subscribed.
    */
   libraryProblem(): Promise<LibraryProblem | null>;
+
+  /** The macOS permissions to ask for on this computer; empty elsewhere. */
+  permissionsWanted(): Promise<Permission[]>;
+  /** Makes macOS ask, if it has not already, and waits for the answer. */
+  requestPermission(permission: Permission): Promise<PermissionAccess>;
+  /** Opens System Settings where the permission is changed. */
+  openPermissionSettings(permission: Permission): Promise<void>;
 
   /**
    * Makes a new, empty library where rekordbox keeps one and loads it;
@@ -2485,6 +2501,8 @@ export interface TrackDetails {
   releaseDate: string;
   /** The audio file's absolute path. */
   path: string;
+  /** The start of `path` that a path mapping put there. Sent only then. */
+  mappedRoot?: string;
   hotCueAutoLoad: boolean;
   publish: boolean;
   hasArtwork: boolean;
