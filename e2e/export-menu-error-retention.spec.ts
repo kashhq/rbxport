@@ -21,7 +21,7 @@ for (const kind of ["folder", "playlist"] as const) {
     const exportAgain = async () => {
       await row.click({ button: "right" });
       await page.getByRole("menuitem", { name: kind === "folder" ? "Export Folder" : "Export Playlist", exact: true }).hover();
-      await page.getByRole("menuitem", { name: "TEST", exact: true }).click();
+      await page.getByRole("menuitem", { name: "TEST (rekordbox)", exact: true }).click(); // FLX: names the format
     };
     await page.clock.install();
     await exportAgain();

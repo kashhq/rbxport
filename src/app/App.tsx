@@ -55,7 +55,7 @@ import { hasEditHistory, runEditHistory, setLibraryEditHistory } from "@/lib/edi
 import { transposeKey } from "@/lib/camelot";
 import { stepMasterGain, toggleMute } from "@/lib/volume";
 import { clampWidth, fitInfo, fitTree, infoBounds, paletteBounds, sidePanels, subHeightBounds, TREE_BOUNDS } from "@/lib/splitter";
-import { exportSummary } from "@/lib/exportSummary";
+// FLX: `exportSummary` is called by `seratoExport.ts`, a summary for each format.
 import { prepareDevicePlaylistDrop } from "@/lib/devicePlaylistDrop";
 import { deviceId, devicePath, renamedDevice } from "@/lib/devices";
 import { canEditDeviceNode, DEVICE_ASKS, deviceNodeId, deviceParentFor, devicePlaylistsOf, isDeviceLibraryKind, parseDeviceNodeId } from "@/lib/deviceLibrary";
@@ -116,7 +116,7 @@ import { useTranslation } from "@/i18n";
 import { useNativeMenu } from "@/store/useNativeMenu";
 import { usePublishPerformSync } from "@/perform/deckState"; // FLX: controller LEDs
 import { usePerformMode } from "@/perform/usePerformMode"; // FLX: LIBRARY / PERFORM
-import { exportToSerato, isSeratoTarget, stickOf, withSerato } from "@/perform/seratoExport"; // FLX: Export Playlist for Serato
+import { agreeToBoth, exportPlaylistToSerato, exportSteps, exportTracksToSerato, stickOf, withSerato, writesRekordbox } from "@/perform/seratoExport"; // FLX: exports for Serato
 
 interface PlaylistTree {
   nodes: readonly TreeNode[];
@@ -2503,7 +2503,7 @@ function AppBody() {
   const exportTrackTo = useCallback(
     (path: string, ids: readonly string[]) => {
       if (ids.length === 0) return;
-      const device = devices.find((d) => d.path === path);
+      const device = devices.find((d) => d.path === stickOf(path)); // FLX: stickOf
       if (!device) {
         refuse(t("That device is no longer connected."));
         return;
@@ -2515,11 +2515,14 @@ function AppBody() {
       void (async () => {
         try {
           const backend = await getBackend();
-          const binding = await reviewDirectExport(backend, device);
+          await agreeToBoth(path, name, backend, t); // FLX: warns of the second copy
+          const binding = writesRekordbox(path) ? await reviewDirectExport(backend, device) : undefined; // FLX: writesRekordbox
           const args = binding ? [binding] as const : [] as const;
-          const written = await backend.exportTracksToDevice(tracks, path, stickDefaults, compatibilityFormat, xdjR1Support, ...args);
-          report(exportSummary(name, written, t));
+          for (const { run, say } of exportSteps(path, name, [tracks], exportTracksToSerato, t)) { // FLX: each format in turn
+          const written = await run(() => backend.exportTracksToDevice(tracks, device.path, stickDefaults, compatibilityFormat, xdjR1Support, ...args)); // FLX: run
+          report(say(written)); // FLX: say
           setDevices(await backend.listDevices());
+          } // FLX: each format in turn
         } catch (e) {
           if (e && typeof e === "object" && "kind" in e && e.kind === "cancelled" || e instanceof Error && e.message === "Export stopped.") report("Export stopped.");
           else refuse(e instanceof Error ? e.message : "That export could not be written.");
@@ -2575,8 +2578,7 @@ function AppBody() {
     }
     return out;
   }, [tree]);
-  const menuDevices = useMemo(() => devices.map((d) => ({ id: d.path, name: d.name })), [devices]);
-  const playlistDevices = useMemo(() => withSerato(menuDevices), [menuDevices]); // FLX: each stick again, for Serato
+  const menuDevices = useMemo(() => withSerato(devices.map((d) => ({ id: d.path, name: d.name }))), [devices]); // FLX: each stick for rekordbox, Serato and both
 
   // Asked first, as rekordbox asks, though Edit › Undo can bring them back.
   const removeTracksFromPlaylist = useCallback(
@@ -3493,21 +3495,23 @@ function AppBody() {
    * the device panel and AppleScript's `export`.
    */
   const writeToDevice = useCallback(
-    async (playlistIds: readonly string[], device: { name: string; path: string }, options: { retainFailure?: boolean; review?: Device; serato?: boolean } = {}): Promise<string> => { // FLX: serato
+    async (playlistIds: readonly string[], device: { name: string; path: string }, options: { retainFailure?: boolean; review?: Device; target?: string } = {}): Promise<string> => { // FLX: target
       if (!playlistIds.length) return "";
       setPendingDeviceWrites((count) => count + 1);
       report(t("Writing to {device}…", { device: device.name }));
       let writeCompleted = false;
       try {
         const backend = await getBackend();
+        const target = options.target ?? device.path; // FLX: the menu's choice of formats
+        await agreeToBoth(target, device.name, backend, t); // FLX: warns of the second copy
         const binding = options.review ? await reviewDirectExport(backend, options.review, playlistIds) : undefined;
         const args = binding ? [binding] as const : [] as const;
         let said = "";
-        for (const playlistId of playlistIds) {
+        for (const { item: playlistId, run, say } of exportSteps(target, device.name, playlistIds, exportPlaylistToSerato, t)) { // FLX: each format in turn
           writeCompleted = false;
-          const written = options.serato ? await exportToSerato(playlistId, device.path) : await backend.exportPlaylist(playlistId, device.path, stickDefaults, deleteUnlistedMusic, compatibilityFormat, xdjR1Support, ...args); // FLX: serato
+          const written = await run(() => backend.exportPlaylist(playlistId, device.path, stickDefaults, deleteUnlistedMusic, compatibilityFormat, xdjR1Support, ...args)); // FLX: run
           writeCompleted = true;
-          said = exportSummary(device.name, written, t);
+          said = say(written); // FLX: say
           report(said);
           setDevices(await backend.listDevices());
         }
@@ -3624,7 +3628,7 @@ function AppBody() {
       ? childrenOf(tree, TREE_ROOT).filter((n) => n.kind === "playlist" || n.kind === "smartPlaylist" || n.kind === "folder").map((n) => n.id)
       : [isHistorySession(tree, node) ? `${HISTORY_EXPORT_PREFIX}${node.id}` : node.id];
     // Said in the note already; nothing else to do with it here.
-    void writeToDevice(ids, device, isSeratoTarget(path) ? { retainFailure: true, serato: true } : { retainFailure: true, review: device }).catch(() => undefined); // FLX: serato
+    void writeToDevice(ids, device, { retainFailure: true, target: path, ...(writesRekordbox(path) ? { review: device } : {}) }).catch(() => undefined); // FLX: target
   }, [devices, refuse, t, tree, writeToDevice]);
 
   // The top of the current view, kept only to write the next start's opening
@@ -3724,7 +3728,7 @@ function AppBody() {
     draggingToDevice: draggedTracks !== null && !hasLooseId(draggedTracks.ids), onDropTracksOnDevice: exportDraggedTo,
     onImportFolderPlaylist: importExplorerFolder,
     onDropFiles: canDropCollectionFiles ? importDroppedFilesTo : undefined,
-    onExport: exportPlaylist, exportDevices: playlistDevices, onExportFile: exportPlaylistFile, onCreatePlaylist: createPlaylistIn, // FLX: playlistDevices
+    onExport: exportPlaylist, exportDevices: menuDevices, onExportFile: exportPlaylistFile, onCreatePlaylist: createPlaylistIn,
     onCreateFolder: createFolderIn, onDeleteNode: deleteNode, onRenameNode: renameNode,
     onMoveNode: readOnly ? undefined : moveBrowserNode, onExpand: expandNode,
     deviceLibraryErrors: deviceLibraries.errors,
@@ -3736,7 +3740,7 @@ function AppBody() {
     onEjectDevice: ejectDevice, onFindDeviceDuplicates: openDeviceDuplicateReview,
     ejectingDeviceId, deviceBusy: syncing || exportRunning || ejectingDeviceId !== null, readOnly,
   }), [
-    draggedTracks, addDraggedTo, addDraggedToDevice, exportDraggedTo, readOnly, canDropCollectionFiles, importDroppedFilesTo, importExplorerFolder, exportPlaylist, playlistDevices, exportPlaylistFile, // FLX: playlistDevices
+    draggedTracks, addDraggedTo, addDraggedToDevice, exportDraggedTo, readOnly, canDropCollectionFiles, importDroppedFilesTo, importExplorerFolder, exportPlaylist, menuDevices, exportPlaylistFile,
     createPlaylistIn, createFolderIn, deleteNode, renameNode, moveBrowserNode, expandNode, deviceLibraries.errors,
     viewPrefs.playlistCounts, createSmartPlaylistIn, editSmartPlaylist,
     addPlaylistArtwork, addToShortcut, sortItems, createOnDevice, renameOnDevice, deleteOnDevice,
@@ -3985,7 +3989,7 @@ function AppBody() {
           onImportFolderPlaylist={importExplorerFolder}
           onDropFiles={canDropCollectionFiles ? importDroppedFilesTo : undefined}
           onExport={exportPlaylist}
-          exportDevices={playlistDevices} // FLX: with Serato
+          exportDevices={menuDevices}
           onExportFile={exportPlaylistFile}
           onCreatePlaylist={createPlaylistIn}
           onCreateFolder={createFolderIn}

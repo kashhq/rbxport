@@ -115,7 +115,7 @@ afterEach(() => {
 async function mountAndOpenMenu() {
   await act(async () => { root.render(<App />); await Promise.resolve(); });
   await act(async () => { await Promise.resolve(); });
-  expect(held.menuDevices).toEqual([{ id: device.path, name: device.name }, { id: `serato:${device.path}`, name: `${device.name} (Serato)` }]); // FLX: and once more for Serato
+  expect(held.menuDevices).toEqual([{ id: device.path, name: `${device.name} (rekordbox)` }, { id: `serato:${device.path}`, name: `${device.name} (Serato)` }, { id: `both:${device.path}`, name: `${device.name} (rekordbox + Serato)` }]); // FLX: a choice of formats
   const open = [...host.querySelectorAll("button")].find((button) => button.textContent === "Open playlist export menu");
   expect(open).toBeDefined();
   act(() => { open?.click(); });
