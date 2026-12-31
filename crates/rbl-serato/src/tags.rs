@@ -3,8 +3,8 @@
 //!
 //! Containers: an ID3 `GEOB` frame in MP3, WAV and AIFF; a base64 comment in
 //! FLAC and atom in M4A, which wrap the same frame's content. The older
-//! `Serato Markers_` is not read: Serato DJ Pro 4.0.7 writes none [OBS, 524
-//! files], and it holds no names.
+//! `Serato Markers_` is not read: Serato DJ Pro 4.0.7 writes it beside the
+//! newer one when a cue is set [OBS], and it holds no names.
 
 use std::path::Path;
 
@@ -24,6 +24,8 @@ use crate::Result;
 
 pub(crate) const MARKERS: &str = "Serato Markers2";
 pub(crate) const GRID: &str = "Serato BeatGrid";
+/// The entry in the cue tag that locks the grid.
+pub(crate) const BPM_LOCK: &[u8] = b"BPMLOCK";
 
 /// A hot cue or saved loop. Serato has eight of each, numbered from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub struct GridPoint {
 pub struct Tags {
     pub cues: Vec<Cue>,
     pub grid: Vec<GridPoint>,
+    /// Serato's analysis leaves a locked grid alone.
+    pub locked: bool,
     /// The file's own length, 0 when it does not say.
     pub duration_ms: u32,
 }
@@ -113,8 +117,20 @@ impl Tags {
 /// Reads an audio file's Serato tags. A format Serato does not tag, or a
 /// file it never touched, answers with none.
 pub fn read(path: &Path) -> Result<Tags> {
+    let ((markers, grid), duration_ms) = raw(path)?;
+    let entries = markers.as_deref().map(entries).unwrap_or_default();
+    Ok(Tags {
+        cues: cues_in(&entries),
+        grid: grid.as_deref().map(parse_grid).unwrap_or_default(),
+        locked: entries.iter().any(|(kind, data)| kind == BPM_LOCK && data.first().is_some_and(|&b| b != 0)),
+        duration_ms,
+    })
+}
+
+/// The tags' content, and the file's length in ms.
+pub(crate) fn raw(path: &Path) -> Result<(Raw, u32)> {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if !matches!(extension.as_str(), "mp3" | "wav" | "aif" | "aiff" | "flac" | "m4a" | "mp4") { return Ok(Tags::default()); }
+    if !matches!(extension.as_str(), "mp3" | "wav" | "aif" | "aiff" | "flac" | "m4a" | "mp4") { return Ok(((None, None), 0)); }
     let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
     let options = ParseOptions::new().read_cover_art(false).parsing_mode(ParsingMode::Relaxed);
     let (markers, grid, length) = match extension.as_str() {
@@ -151,14 +167,11 @@ pub fn read(path: &Path) -> Result<Tags> {
             (of("markersv2"), of("beatgrid"), file.properties().duration())
         }
     };
-    Ok(Tags {
-        cues: markers.as_deref().map(parse_markers).unwrap_or_default(),
-        grid: grid.as_deref().map(parse_grid).unwrap_or_default(),
-        duration_ms: u32::try_from(length.as_millis()).unwrap_or(0),
-    })
+    Ok(((markers, grid), u32::try_from(length.as_millis()).unwrap_or(0)))
 }
 
-type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
+/// The content of the cue tag and of the grid tag.
+pub(crate) type Raw = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn id3(tag: Option<&Id3v2Tag>) -> Raw {
     let mut found: Raw = (None, None);
@@ -204,21 +217,25 @@ fn until_nul(bytes: &[u8]) -> &[u8] {
 
 /// `Serato Markers2`: `01 01`, then base64 of `01 01` and entries, each a
 /// NUL-terminated type, a u32 length and that many bytes. An empty type ends
-/// the list. Entries that do not fit are left out.
-fn parse_markers(content: &[u8]) -> Vec<Cue> {
+/// the list, as does one that does not fit.
+pub(crate) fn entries(content: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let Some(decoded) = content.strip_prefix(&[1, 1]).and_then(decode) else { return Vec::new() };
     let Some(mut rest) = decoded.strip_prefix(&[1, 1]) else { return Vec::new() };
-    let mut cues = Vec::new();
+    let mut entries = Vec::new();
     loop {
         let kind = until_nul(rest);
         if kind.is_empty() { break; }
         let at = kind.len() + 1;
         let Some(length) = be32(rest, at) else { break };
         let Some(data) = (at + 4).checked_add(length as usize).and_then(|end| rest.get(at + 4..end)) else { break };
-        if let Some(cue) = match kind { b"CUE" => cue(data), b"LOOP" => saved_loop(data), _ => None } { cues.push(cue); }
+        entries.push((kind.to_vec(), data.to_vec()));
         rest = &rest[at + 4 + data.len()..];
     }
-    cues
+    entries
+}
+
+fn cues_in(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<Cue> {
+    entries.iter().filter_map(|(kind, data)| match kind.as_slice() { b"CUE" => cue(data), b"LOOP" => saved_loop(data), _ => None }).collect()
 }
 
 fn cue(data: &[u8]) -> Option<Cue> {
@@ -266,6 +283,8 @@ fn parse_grid(content: &[u8]) -> Vec<GridPoint> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn parse_markers(content: &[u8]) -> Vec<Cue> { cues_in(&entries(content)) }
 
     fn entry(kind: &str, data: &[u8]) -> Vec<u8> {
         [kind.as_bytes(), &[0], &u32::try_from(data.len()).unwrap().to_be_bytes(), data].concat()
@@ -319,7 +338,7 @@ mod tests {
 
     #[test]
     fn writes_out_every_beat_both_ways_from_the_points() {
-        let tags = Tags { cues: vec![], duration_ms: 6_000, grid: vec![
+        let tags = Tags { cues: vec![], locked: false, duration_ms: 6_000, grid: vec![
             GridPoint { seconds: 1.2, bpm: 120.0, beats: Some(4) },
             GridPoint { seconds: 3.2, bpm: 60.0, beats: None },
         ] };
@@ -329,7 +348,7 @@ mod tests {
             (3200, 1, 6_000), (4200, 2, 6_000), (5200, 3, 6_000),
         ]);
         assert_eq!(Tags::default().beats(), []);
-        let before = Tags { duration_ms: 1_000, grid: vec![GridPoint { seconds: -0.25, bpm: 120.0, beats: None }], cues: vec![] };
+        let before = Tags { locked: false, duration_ms: 1_000, grid: vec![GridPoint { seconds: -0.25, bpm: 120.0, beats: None }], cues: vec![] };
         assert_eq!(before.beats().iter().map(|b| (b.ms, b.number)).collect::<Vec<_>>(), [(250, 2), (750, 3)]);
     }
 
