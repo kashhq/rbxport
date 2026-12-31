@@ -16,8 +16,8 @@ use std::sync::Arc;
 use rbl_export::{ExportWarning, SourcePlaylist, SourceTrack};
 use rbl_serato::library::{self, Track};
 use rbl_serato::tag_write;
-use rbl_serato::tags::{Beat, Cue, GridPoint};
-use rbl_serato::write::{self, Listing};
+use rbl_serato::tags::{self, Beat, Cue, GridPoint};
+use rbl_serato::write::{self, Listing, Refresh};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -32,7 +32,7 @@ const FOLDER: &str = "Serato Music";
 const RECEIPT: &str = ".rbxport.json";
 /// Raised when the tags written for the same cues and grid change, so the
 /// next export writes them again.
-const TAGS_VERSION: u32 = 1;
+const TAGS_VERSION: u32 = 2;
 
 /// A copy as this app left it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,10 +48,28 @@ struct Copied {
     /// is made, so after a stop the file is one or the other, and ours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     was: Option<String>,
+    /// What stands for the cues and for the grid it was given: two of each
+    /// while the copy is being replaced, none from version 1 of the tags.
+    #[serde(default)]
+    cues: Vec<String>,
+    #[serde(default)]
+    grid: Vec<String>,
+    /// Serato, or its user, has changed the file since it was first copied, so
+    /// it is updated as it is and not from the source.
+    #[serde(default)]
+    touched: bool,
+    /// Its cues are the user's.
+    #[serde(default)]
+    kept: bool,
 }
 
 /// What a file on the stick is, next to what was recorded of it.
-enum Found { Ours, Replaced, Edited }
+enum Found {
+    Ours,
+    Replaced,
+    /// With the hash it has now.
+    Edited(String),
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CrateWritten {
@@ -256,7 +274,7 @@ impl Copied {
         let meta = std::fs::metadata(&at)?;
         if wanted && self.modified != 0 && meta.len() == self.size && modified(&meta) == self.modified { return Ok(Found::Ours); }
         let hash = hash_file(&at)?;
-        Ok(if hash == self.hash { Found::Ours } else if self.was.as_ref() == Some(&hash) { Found::Replaced } else { Found::Edited })
+        Ok(if hash == self.hash { Found::Ours } else if self.was.as_ref() == Some(&hash) { Found::Replaced } else { Found::Edited(hash) })
     }
 }
 
@@ -301,7 +319,7 @@ fn put(root: &Path, from: &Path, path: &str, hash: &str, replace: bool) -> std::
 enum Step {
     /// The copy is as it should be already.
     Same,
-    /// Its tags or audio were changed on the stick since. Kept.
+    /// Its cues were changed on the stick since. Kept.
     Edited,
     Added,
     Updated,
@@ -312,8 +330,73 @@ fn held(root: &Path, key: &str, receipt: &Receipt) -> Option<Copied> {
     receipt.tracks.get(key).filter(|copied| root.join(&copied.path).is_file()).cloned()
 }
 
+/// Where a track is on the stick, and what its step of the export came to.
+struct Placed {
+    path: String,
+    step: Step,
+    refresh: Refresh,
+    /// Its grid is ours, and so locked.
+    locked: bool,
+}
+
+/// What stands for cues when a copy is compared with what was written: all
+/// that can be set in Serato. A loop's colour cannot [ASSUME], so it is left out.
+fn cue_mark(cues: &[Cue]) -> String {
+    let mut all: Vec<String> = cues.iter().map(|cue| {
+        format!("{} {} {:?} {:?} {:?}", cue.index, cue.start_ms, cue.end_ms, cue.end_ms.is_none().then_some(cue.rgb), cue.name)
+    }).collect();
+    all.sort();
+    blake3::hash(all.join("\n").as_bytes()).to_hex().to_string()
+}
+
+fn grid_mark(grid: &[GridPoint]) -> String {
+    let all: Vec<String> = grid.iter().map(|point| format!("{:.3} {:.2} {:?}", point.seconds, point.bpm, point.beats)).collect();
+    blake3::hash(all.join("\n").as_bytes()).to_hex().to_string()
+}
+
+fn temporary(from: &Path) -> std::io::Result<tempfile::TempPath> {
+    let extension = from.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    let copy = tempfile::Builder::new().prefix("rbxport-serato-").suffix(&extension).tempfile()?.into_temp_path();
+    copy_bytes(from, &copy)?;
+    Ok(copy)
+}
+
+fn untagged(track: &SourceTrack, error: &rbl_serato::Error) -> ExportWarning {
+    ExportWarning { track_id: track.id, title: track.title.clone(), reason: "serato-tags".into(), detail: Some(error.to_string()) }
+}
+
+/// The track as a new copy has it.
+fn fresh(track: &SourceTrack, cues: &[Cue], grid: &[GridPoint], warnings: &mut Vec<ExportWarning>) -> std::io::Result<tempfile::TempPath> {
+    let tagged = temporary(&track.source_path)?;
+    // With no hot cue of its own, the file's own Serato cues stay.
+    if let Err(error) = tag_write::write(&tagged, (!cues.is_empty()).then_some(cues), grid) {
+        // The track still plays without them.
+        copy_bytes(&track.source_path, &tagged)?;
+        warnings.push(untagged(track, &error));
+    }
+    Ok(tagged)
+}
+
+/// Replaces the copy the receipt has of `key` with `tagged`, or adds it. The
+/// receipt is saved first and then says both what is there and what will be.
+fn swap(root: &Path, key: &str, tagged: &Path, replace: bool, mut new: Copied, old: Option<&Copied>, receipt: &mut Receipt) -> std::io::Result<()> {
+    let marks = (new.cues.clone(), new.grid.clone());
+    if let Some(old) = old {
+        new.cues.extend(old.cues.iter().cloned());
+        new.grid.extend(old.grid.iter().cloned());
+    }
+    (new.size, new.modified) = (0, 0);
+    receipt.tracks.insert(key.to_owned(), new.clone());
+    receipt.save(root)?;
+    let meta = put(root, tagged, &new.path, &new.hash, replace)?;
+    (new.size, new.modified, new.was) = (meta.len(), modified(&meta), None);
+    (new.cues, new.grid) = marks;
+    receipt.tracks.insert(key.to_owned(), new);
+    Ok(())
+}
+
 /// Puts one track on the stick, or finds it there.
-fn place(root: &Path, track: &SourceTrack, key: &str, receipt: &mut Receipt, warnings: &mut Vec<ExportWarning>) -> std::io::Result<(String, Step)> {
+fn place(root: &Path, track: &SourceTrack, key: &str, receipt: &mut Receipt, warnings: &mut Vec<ExportWarning>) -> std::io::Result<Placed> {
     let meta = std::fs::metadata(&track.source_path)?;
     let (cues, grid) = (cues_of(track), grid_of(track));
     let recipe = blake3::hash(format!("{TAGS_VERSION} {} {} {cues:?} {grid:?} {}", meta.len(), modified(&meta), track.source_path.display()).as_bytes()).to_hex().to_string();
@@ -322,34 +405,90 @@ fn place(root: &Path, track: &SourceTrack, key: &str, receipt: &mut Receipt, war
     let held = held(root, key, receipt).filter(|copied| kind(Path::new(&copied.path)) == kind(&track.source_path));
     let mut was = None;
     if let Some(copied) = &held {
-        match copied.find(root, copied.recipe == recipe)? {
-            Found::Edited => return Ok((copied.path.clone(), Step::Edited)),
-            Found::Ours if copied.recipe == recipe => return Ok((copied.path.clone(), Step::Same)),
-            Found::Ours => was = Some(copied.hash.clone()),
-            Found::Replaced => was.clone_from(&copied.was),
-        }
+        let now = match copied.find(root, copied.recipe == recipe)? {
+            Found::Ours if copied.recipe == recipe => {
+                let step = if copied.kept { Step::Edited } else { Step::Same };
+                return Ok(Placed { path: copied.path.clone(), step, refresh: Refresh::Nothing, locked: !grid.is_empty() });
+            }
+            Found::Ours => copied.hash.clone(),
+            Found::Replaced => copied.was.clone().unwrap_or_default(),
+            Found::Edited(hash) => return retag(root, track, key, (&cues, &grid), recipe, (copied, hash), receipt, warnings),
+        };
+        if copied.touched { return retag(root, track, key, (&cues, &grid), recipe, (copied, now), receipt, warnings); }
+        was = Some(now);
     }
 
-    let extension = track.source_path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-    let tagged = tempfile::Builder::new().prefix("rbxport-serato-").suffix(&extension).tempfile()?.into_temp_path();
-    copy_bytes(&track.source_path, &tagged)?;
-    if let Err(error) = tag_write::write(&tagged, &cues, &grid) {
-        // The track still plays without them.
-        copy_bytes(&track.source_path, &tagged)?;
-        warnings.push(ExportWarning { track_id: track.id, title: track.title.clone(), reason: "serato-tags".into(), detail: Some(error.to_string()) });
-    }
+    let tagged = fresh(track, &cues, &grid, warnings)?;
     let path = match &held {
         Some(copied) => copied.path.clone(),
         None => free_path(root, track, key, receipt).ok_or_else(|| std::io::Error::other("no free name for the file"))?,
     };
+    let tags = tags::read(&tagged).unwrap_or_default();
+    let new = Copied {
+        path: path.clone(), hash: hash_file(&tagged)?, recipe, was, cues: vec![cue_mark(&tags.cues)], grid: vec![grid_mark(&tags.grid)], ..Copied::default()
+    };
+    swap(root, key, &tagged, held.is_some(), new, held.as_ref(), receipt)?;
+    let step = if held.is_some() { Step::Updated } else { Step::Added };
+    Ok(Placed { path, step, refresh: Refresh::All, locked: tags.locked })
+}
+
+/// Brings a copy that changed on the stick up to date. Analysing a track in
+/// Serato is enough to change it, so what matters is whose cues and grid it
+/// has: ours are updated, the user's stay. It is done in the copy as it is
+/// now, which keeps all else Serato put there. `held` is the copy as recorded,
+/// and the hash of the file.
+#[allow(clippy::too_many_arguments, reason = "`place`'s inputs and what it found")]
+fn retag(
+    root: &Path, track: &SourceTrack, key: &str, (cues, grid): (&[Cue], &[GridPoint]), recipe: String,
+    held: (&Copied, String), receipt: &mut Receipt, warnings: &mut Vec<ExportWarning>,
+) -> std::io::Result<Placed> {
+    let (copied, now) = held;
+    let at = root.join(&copied.path);
+    let left = || Placed { path: copied.path.clone(), step: Step::Edited, refresh: Refresh::Nothing, locked: false };
+    let Ok(there) = tags::read(&at) else { return Ok(left()) };
+    let (its_cues, its_grid) = (cue_mark(&there.cues), grid_mark(&there.grid));
+    let accept = |hash: String, kept: bool, receipt: &mut Receipt| -> std::io::Result<()> {
+        let meta = std::fs::metadata(&at)?;
+        receipt.tracks.insert(key.to_owned(), Copied { hash, size: meta.len(), modified: modified(&meta), was: None, touched: true, kept, ..copied.clone() });
+        Ok(())
+    };
+    // Unless a stop came before the file was replaced, there is nothing new.
+    if copied.recipe == recipe && copied.was.as_ref() != Some(&now) {
+        let kept = !copied.cues.contains(&its_cues);
+        accept(now, kept, receipt)?;
+        let step = if kept { Step::Edited } else { Step::Same };
+        return Ok(Placed { step, ..left() });
+    }
+
+    let fresh = fresh(track, cues, grid, warnings)?;
+    let Ok(wanted) = tags::read(&fresh) else { return Ok(left()) };
+    // Another recording: these cues would not fit the one that is there.
+    if there.duration_ms.abs_diff(wanted.duration_ms) > 100 { return Ok(left()); }
+    let (new_cues, new_grid) = (cue_mark(&wanted.cues), grid_mark(&wanted.grid));
+    let keep_cues = its_cues != new_cues && !copied.cues.contains(&its_cues);
+    // Version 1 did not lock the grid, nor record it: one that differs is
+    // Serato's analysis.
+    let keep_grid = its_grid != new_grid && !copied.grid.is_empty() && !copied.grid.contains(&its_grid);
+    let tagged = temporary(&at)?;
+    let grid = if keep_grid || (its_grid == new_grid && there.locked) { &[] } else { grid };
+    if let Err(error) = tag_write::write(&tagged, (!keep_cues && its_cues != new_cues).then_some(&wanted.cues), grid) {
+        warnings.push(untagged(track, &error));
+        return Ok(left());
+    }
     let hash = hash_file(&tagged)?;
-    let mut copied = Copied { path: path.clone(), size: 0, modified: 0, hash, recipe, was };
-    receipt.tracks.insert(key.to_owned(), copied.clone());
-    receipt.save(root)?;
-    let meta = put(root, &tagged, &path, &copied.hash, held.is_some())?;
-    (copied.size, copied.modified, copied.was) = (meta.len(), modified(&meta), None);
-    receipt.tracks.insert(key.to_owned(), copied);
-    Ok((path, if held.is_some() { Step::Updated } else { Step::Added }))
+    let new = Copied {
+        path: copied.path.clone(), recipe, was: Some(now.clone()), touched: true, kept: keep_cues,
+        cues: if keep_cues { copied.cues.clone() } else { vec![new_cues] },
+        grid: if keep_grid { copied.grid.clone() } else { vec![new_grid] },
+        hash: hash.clone(), size: 0, modified: 0,
+    };
+    if hash == now {
+        let meta = std::fs::metadata(&at)?;
+        receipt.tracks.insert(key.to_owned(), Copied { size: meta.len(), modified: modified(&meta), was: None, ..new });
+        return Ok(Placed { step: if keep_cues { Step::Edited } else { Step::Same }, ..left() });
+    }
+    swap(root, key, &tagged, true, new, Some(copied), receipt)?;
+    Ok(Placed { step: Step::Updated, refresh: if keep_grid { Refresh::Nothing } else { Refresh::Grid }, locked: !keep_grid && !wanted.grid.is_empty(), ..left() })
 }
 
 fn read_database(root: &Path) -> AppResult<Option<Vec<u8>>> {
@@ -402,10 +541,10 @@ fn copy_all(
         let own = track.source_path.strip_prefix(root).ok().filter(|_| track.source_path.is_file()).and_then(Path::to_str).map(|p| p.replace('\\', "/"));
         let key = format!("{db_id}:{}:{}", track.id, if track.id == 0 { track.source_path.to_string_lossy() } else { "".into() });
         let placed = match own {
-            Some(path) => Ok((path, Step::Same)),
+            Some(path) => Ok(Placed { path, step: Step::Same, refresh: Refresh::Nothing, locked: false }),
             None => place(root, track, &key, receipt, &mut report.warnings),
         };
-        let (path, step) = match placed {
+        let Placed { path, step, refresh, locked } = match placed {
             Ok(placed) => placed,
             Err(error) => {
                 // The stick gone or full ends it; one bad file does not.
@@ -414,10 +553,9 @@ fn copy_all(
                 if track.source_path.is_file() { report.failed.push(format!("{}: {error}", track.title)); } else { report.skipped.push(track.title.clone()); }
                 // Its last copy still plays, so it stays in the crate.
                 let Some(copied) = held(root, &key, receipt) else { listings.push(None); continue };
-                (copied.path, Step::Same)
+                Placed { path: copied.path, step: Step::Same, refresh: Refresh::Nothing, locked: false }
             }
         };
-        let refresh = matches!(step, Step::Updated);
         match step {
             Step::Same => report.reused += 1,
             Step::Edited => { report.reused += 1; report.kept_existing += 1; }
@@ -427,7 +565,7 @@ fn copy_all(
         if matches!(step, Step::Added | Step::Updated) {
             report.bytes_copied += std::fs::metadata(root.join(&path)).map_or(0, |m| m.len());
         }
-        listings.push(Some(Listing { refresh, track: Track {
+        listings.push(Some(Listing { refresh, locked, track: Track {
             path, title: track.title.clone(), artist: track.artist.clone(), album: track.album.clone(), genre: track.genre.clone(),
             comment: track.comment.clone(), label: track.label.clone(), key: track.key.clone(), bpm_x100: track.bpm_x100,
             duration_sec: u32::from(track.duration_sec), added: now,

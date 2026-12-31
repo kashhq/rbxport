@@ -82,19 +82,41 @@ last copy and its place. The record is saved before each copy, so a stop never
 makes our own copy look edited.
 
 Nothing is deleted: a track taken off the playlist leaves the crate, not the
-stick, and a renamed playlist gets a new crate beside the old one. A copy whose
-tags changed on the stick since is kept, and so gets no later cue edits from the
-collection. Serato and rekordbox must be closed.
+stick, and a renamed playlist gets a new crate beside the old one. Serato and
+rekordbox must be closed.
 
-[UNKNOWN] No exported stick has been opened in Serato, and it is not known
-whether 4.x reads these older files from a USB. Evidence for the layouts:
+Serato changes a copy when it analyses it, so a changed file says little. Cues
+and grid are compared with what was written, each on its own: ours are updated,
+ones set in Serato stay. The update goes into the copy as it is on the stick, so
+its waveform, colours and tag edits stay too; a title changed in the collection
+then reaches the crate list only for copies Serato has not touched. A copy whose
+length differs from the source is another recording and is left alone.
+
+## Seen in Serato DJ Pro 4.0.7
+
+[OBS, 2026-12-31: 20 MP3s in one nested crate on a FAT32 stick, macOS.]
+
+- On first sight it imports `database V2` and `Subcrates` into its own
+  `_Serato_/Library/location.sqlite`, and keeps ours in `DBV2-legacy.zip`. When
+  it quits it writes the older files again, and zips the ones before to
+  `Export Backups`.
+- All cues, names and colours showed and stayed. A cue set there landed in
+  `Serato Markers2`, with a `Serato Markers_` beside it.
+- It analysed 15 of the 20 by itself, adding `Serato Autotags` and `Serato
+  Overview`, and **replaced the grid of 13**: 10 by up to 22 ms, 3 by over 100.
+  `BPMLOCK` was 0 then. It is 1 now, and `bbgl` in the library record.
+- [UNKNOWN] Whether the lock stops that, how hot loops show, and whether a
+  second export is noticed. `last_seen_dbv2_library` holds the size and MD5 of
+  `database V2`, so probably.
+
+Evidence for the layouts:
 
 - Crates: `new_crate` reproduced two of 4.0.7's own crate files exactly, by the
   MD5 in its `root.sqlite` (337 and 8519 bytes) [OBS].
 - `database V2`: fields as read from 4.0.7's file; not proven byte for byte.
 - Tags: read back after every write. Tested on MP3, FLAC, M4A, WAV and AIFF
   copies: the decoded audio was the same, and in the MP3s so were the other
-  tags. `BPMLOCK` is written 0, as in every file seen.
+  tags. The same on 20 copies 4.0.7 had analysed: its own tags stayed.
 - FLAC is written by our own code: lofty 0.22.4 overwrites the first audio byte
   of a FLAC whose header does not end in padding [OBS]. Upstream's tag writer
   (`rbl_db::key_tag`) has its own FLAC code as well.
@@ -116,5 +138,5 @@ whether 4.x reads these older files from a USB. Evidence for the layouts:
   Stored colours are not the ones DJ Pro shows; the mapping is unknown [DOC].
 - `Serato BeatGrid`: positions are seconds [OBS: consistent, not checked by ear].
 - `Serato Markers_` is the older cue tag. The docs say Serato prefers it when
-  both exist; 4.0.7 wrote none [OBS], so it is not read. Files from older
-  versions may differ.
+  both exist. 4.0.7 writes it beside the newer one when a cue is set [OBS], so
+  it is not read; writing cues removes it. Files from older versions may differ.

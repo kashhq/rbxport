@@ -275,3 +275,13 @@ the normal case; both asks first, because it stores the music twice. Sharing
 one copy is not possible: Serato's cues live in the file, and a rekordbox stick
 relies on its files matching what its library recorded.
 Consequence: upstream tests that pick a stick by its bare name need the format.
+
+## 2026-12-31 — Exported Serato grids are locked, and a copy is updated tag by tag
+
+Why: on the first real try 4.0.7 analysed the copies by itself, replaced 13 of
+20 grids, and so changed the files, which made the export treat them as edited.
+Decision: write the grid locked. Compare cues and grid with what was written,
+not the file, and update a copy Serato has touched in place.
+Consequence: adjusting a grid in Serato takes unlocking it first. Such a copy
+does not get other changes to the source file. Receipts from version 1 have no
+marks, so a grid that differs there is taken for Serato's analysis.

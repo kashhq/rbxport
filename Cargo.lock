@@ -4009,7 +4009,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-controller"
-version = "1.14.1"
+version = "1.15.0"
 dependencies = [
  "tracing",
 ]
@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-serato"
-version = "1.14.1"
+version = "1.15.0"
 dependencies = [
  "base64 0.22.1",
  "lofty",

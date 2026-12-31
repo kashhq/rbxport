@@ -24,12 +24,18 @@ fn text(tag: &str, value: &str) -> Vec<u8> {
     record(tag, &value.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>())
 }
 
-/// A track to list, and whether a listing already there takes these values.
-/// Left as it is, that listing keeps what Serato or its user changed.
+/// What a listing already there takes from a new one. The rest of it keeps what
+/// Serato or its user changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh { Nothing, Grid, All }
+
+/// A track to list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub track: Track,
-    pub refresh: bool,
+    pub refresh: Refresh,
+    /// Its file's grid is locked. Serato keeps that here too.
+    pub locked: bool,
 }
 
 /// What Serato calls the file's type. A WAV is `wave` [DOC, rb2serato].
@@ -42,7 +48,7 @@ fn kind(path: &str) -> String {
     }
 }
 
-fn fields(track: &Track) -> Vec<Vec<u8>> {
+fn fields(Listing { track, locked, .. }: &Listing) -> Vec<Vec<u8>> {
     let mut fields = vec![text("ttyp", &kind(&track.path)), text("pfil", &track.path)];
     for (tag, value) in [
         ("tsng", &track.title), ("tart", &track.artist), ("talb", &track.album), ("tgen", &track.genre),
@@ -53,6 +59,7 @@ fn fields(track: &Track) -> Vec<Vec<u8>> {
     if track.bpm_x100 > 0 { fields.push(text("tbpm", &format!("{}.{:02}", track.bpm_x100 / 100, track.bpm_x100 % 100))); }
     if track.duration_sec > 0 { fields.push(text("tlen", &format!("{:02}:{:02}.00", track.duration_sec / 60, track.duration_sec % 60))); }
     if track.added > 0 { fields.push(record("uadd", &track.added.to_be_bytes())); }
+    if *locked { fields.push(record("bbgl", &[1])); }
     fields
 }
 
@@ -68,8 +75,9 @@ pub fn database(existing: Option<&[u8]>, listings: &[Listing]) -> Result<Vec<u8>
                 let path = inside.iter().find(|f| f.tag == b"pfil").map(|f| clean_path(f.data)).unwrap_or_default();
                 let found = listings.iter().find(|l| l.track.path == path);
                 known.insert(path);
-                found.filter(|l| l.refresh).map(|l| {
-                    let new = fields(&l.track);
+                found.filter(|l| l.refresh != Refresh::Nothing).map(|l| {
+                    let mut new = fields(l);
+                    if l.refresh == Refresh::Grid { new.retain(|field| field.starts_with(b"tbpm") || field.starts_with(b"bbgl")); }
                     // Its other fields, such as the play count, stay. When it
                     // was added stays too.
                     let kept = inside.iter().filter(|f| f.tag == b"uadd" || !new.iter().any(|n| n.starts_with(f.tag)));
@@ -83,7 +91,7 @@ pub fn database(existing: Option<&[u8]>, listings: &[Listing]) -> Result<Vec<u8>
         },
     }
     for listing in listings {
-        if known.insert(listing.track.path.clone()) { out.extend(record("otrk", &fields(&listing.track).concat())); }
+        if known.insert(listing.track.path.clone()) { out.extend(record("otrk", &fields(listing).concat())); }
     }
     Ok(out)
 }
@@ -159,7 +167,7 @@ mod tests {
     }
 
     fn listing(path: &str, title: &str, refresh: bool) -> Listing {
-        Listing { refresh, track: Track { path: path.into(), title: title.into(), artist: "Å".into(), key: "8A".into(), bpm_x100: 12_805, duration_sec: 185, added: 9, ..Track::default() } }
+        Listing { refresh: if refresh { Refresh::All } else { Refresh::Nothing }, locked: false, track: Track { path: path.into(), title: title.into(), artist: "Å".into(), key: "8A".into(), bpm_x100: 12_805, duration_sec: 185, added: 9, ..Track::default() } }
     }
 
     fn paths(of: &[&str]) -> Vec<String> { of.iter().map(|p| (*p).to_owned()).collect() }
@@ -189,6 +197,13 @@ mod tests {
         let refreshed = database(Some(&theirs), &[listing("a.mp3", "New", true), listing("b.mp3", "B", true)]).unwrap();
         assert!(refreshed.windows(12).any(|w| w == record("utpc", &[0, 0, 0, 7])), "the play count is kept");
         assert_eq!(drive(&refreshed, &[]).tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["New", "B"]);
+
+        let mut grid = Listing { refresh: Refresh::Grid, locked: true, ..listing("a.mp3", "Newer", true) };
+        grid.track.bpm_x100 = 9_000;
+        let locked = database(Some(&refreshed), &[grid]).unwrap();
+        assert!(locked.windows(9).any(|w| w == record("bbgl", &[1])));
+        let first = &drive(&locked, &[]).tracks[0];
+        assert_eq!((first.title.as_str(), first.bpm_x100), ("New", 9_000), "only its grid");
         assert!(database(Some(&theirs[..theirs.len() - 1]), &[]).is_err(), "a damaged database is never rewritten");
     }
 

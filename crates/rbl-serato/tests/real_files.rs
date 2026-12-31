@@ -47,7 +47,7 @@ fn writes_tags_that_read_back_and_replace_each_other() {
     for file in list.lines() {
         let file = std::path::Path::new(file);
         for cues in [vec![cue(0, Some(5_000), "Loop"), cue(0, None, "Drop"), cue(7, None, "Größe")], vec![cue(2, None, "")]] {
-            write(file, &cues, &grid_of(&beats)).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            write(file, Some(&cues), &grid_of(&beats)).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             let found = read(file).unwrap();
             assert_eq!((found.cues.len(), found.grid.len()), (cues.len(), 1), "{}", file.display());
         }

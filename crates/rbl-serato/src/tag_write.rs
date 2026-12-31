@@ -15,7 +15,7 @@ use lofty::mpeg::MpegFile;
 use lofty::tag::TagExt;
 use lofty::TextEncoding;
 
-use crate::tags::{self, Beat, Cue, GridPoint, GRID, MARKERS};
+use crate::tags::{self, Beat, Cue, GridPoint, BPM_LOCK, GRID, MARKERS};
 use crate::{Error, Result};
 
 /// The older cue tag. Serato prefers it where both exist [DOC], so one left
@@ -45,23 +45,32 @@ pub fn is_taggable(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp3", "wav", "aif", "aiff", "flac", "m4a", "mp4"].iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
-/// Puts `cues` and `grid` in the file at `copy`. An empty one leaves what the
-/// file has. Reads them back before it answers.
-pub fn write(copy: &Path, cues: &[Cue], grid: &[GridPoint]) -> Result<()> {
-    if !is_taggable(copy) || (cues.is_empty() && grid.is_empty()) { return Ok(()); }
+/// Puts `cues` and `grid` in the file at `copy`, the grid locked, or Serato's
+/// analysis would replace it [OBS, 4.0.7]. `None` or an empty grid leaves what
+/// the file has, as does everything else Serato keeps beside them. Reads them
+/// back before it answers.
+pub fn write(copy: &Path, cues: Option<&[Cue]>, grid: &[GridPoint]) -> Result<()> {
+    if !is_taggable(copy) || (cues.is_none() && grid.is_empty()) { return Ok(()); }
     // Cues first, then loops, as Serato lists them.
-    let (mut listed, held): (Vec<Cue>, Vec<Cue>) = cues.iter().cloned().partition(|cue| cue.end_ms.is_none());
-    listed.extend(held);
-    let markers = (!cues.is_empty()).then(|| markers(&listed));
+    let listed = cues.map(|cues| {
+        let (mut listed, held): (Vec<Cue>, Vec<Cue>) = cues.iter().cloned().partition(|cue| cue.end_ms.is_none());
+        listed.extend(held);
+        listed
+    });
+    let existing = tags::raw(copy)?.0;
+    let entries = existing.as_deref().map(tags::entries).unwrap_or_default();
+    // One that cannot be read is not rewritten just to lock the grid.
+    let unreadable = existing.is_some() && entries.is_empty();
+    let markers = (cues.is_some() || !unreadable).then(|| markers(entries, listed.as_deref(), !grid.is_empty()));
     let beatgrid = (!grid.is_empty()).then(|| beatgrid(grid));
     let (markers, beatgrid) = (markers.as_deref(), beatgrid.as_deref());
     let mut file = std::io::BufReader::new(std::fs::File::open(copy)?);
     // Cover art is read, since whatever is not read is not written back.
     let options = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
     match copy.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
-        "mp3" => id3(MpegFile::read_from(&mut file, options)?.remove_id3v2(), copy, markers, beatgrid)?,
-        "wav" => id3(WavFile::read_from(&mut file, options)?.remove_id3v2(), copy, markers, beatgrid)?,
-        "aif" | "aiff" => id3(AiffFile::read_from(&mut file, options)?.remove_id3v2(), copy, markers, beatgrid)?,
+        "mp3" => id3(MpegFile::read_from(&mut file, options)?.remove_id3v2(), copy, cues.is_some(), markers, beatgrid)?,
+        "wav" => id3(WavFile::read_from(&mut file, options)?.remove_id3v2(), copy, cues.is_some(), markers, beatgrid)?,
+        "aif" | "aiff" => id3(AiffFile::read_from(&mut file, options)?.remove_id3v2(), copy, cues.is_some(), markers, beatgrid)?,
         "flac" => {
             let comments: Vec<_> = [("SERATO_MARKERS_V2", MARKERS, markers), ("SERATO_BEATGRID", GRID, beatgrid)].into_iter()
                 .filter_map(|(key, name, content)| Some((key, wrap(name, content?)))).collect();
@@ -81,7 +90,7 @@ pub fn write(copy: &Path, cues: &[Cue], grid: &[GridPoint]) -> Result<()> {
     let found = tags::read(copy)?;
     let near = |a: &GridPoint, b: &GridPoint| (a.seconds - b.seconds).abs() < 0.001 && (a.bpm - b.bpm).abs() < 0.01 && a.beats == b.beats;
     let same_grid = found.grid.len() == grid.len() && found.grid.iter().zip(grid).all(|(a, b)| near(a, b));
-    if (!cues.is_empty() && found.cues != listed) || (!grid.is_empty() && !same_grid) {
+    if listed.is_some_and(|listed| found.cues != listed) || (!grid.is_empty() && (!same_grid || markers.is_some() && !found.locked)) {
         return Err(Error::Damaged("the tags did not read back as written"));
     }
     Ok(())
@@ -146,7 +155,7 @@ fn flac_with(file: &[u8], comments: &[(&str, String)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn id3(tag: Option<Id3v2Tag>, copy: &Path, markers: Option<&[u8]>, beatgrid: Option<&[u8]>) -> Result<()> {
+fn id3(tag: Option<Id3v2Tag>, copy: &Path, new_cues: bool, markers: Option<&[u8]>, beatgrid: Option<&[u8]>) -> Result<()> {
     let mut tag = tag.unwrap_or_default();
     // Kept at the version it has: players differ in what they make of 2.4.
     let mut options = WriteOptions::default();
@@ -156,7 +165,7 @@ fn id3(tag: Option<Id3v2Tag>, copy: &Path, markers: Option<&[u8]>, beatgrid: Opt
             GeneralEncapsulatedObject::parse(&raw.data, FrameFlags::default()).is_ok_and(|object| object.descriptor.as_deref() == Some(name)),
         _ => false,
     };
-    tag.retain(|frame| !(markers.is_some() && (named(frame, MARKERS) || named(frame, OLD_MARKERS)) || beatgrid.is_some() && named(frame, GRID)));
+    tag.retain(|frame| !(markers.is_some() && (named(frame, MARKERS) || new_cues && named(frame, OLD_MARKERS)) || beatgrid.is_some() && named(frame, GRID)));
     for (name, content) in [(MARKERS, markers), (GRID, beatgrid)] {
         let Some(content) = content else { continue };
         let object = GeneralEncapsulatedObject::new(TextEncoding::Latin1, Some(MIME.into()), None, Some(name.into()), content.to_vec());
@@ -176,20 +185,32 @@ fn wrap(name: &str, content: &[u8]) -> String {
     String::from_utf8_lossy(&lines(&[MIME.as_bytes(), &[0, 0], name.as_bytes(), &[0], content].concat())).into_owned()
 }
 
-fn markers(cues: &[Cue]) -> Vec<u8> {
-    let entry = |kind: &str, data: &[u8]| [kind.as_bytes(), &[0], &u32::try_from(data.len()).unwrap_or(0).to_be_bytes(), data].concat();
+/// The cue tag from its present entries, with `cues` in place of its own when
+/// there are any to put, and the grid's lock on when `lock` is set.
+fn markers(present: Vec<(Vec<u8>, Vec<u8>)>, cues: Option<&[Cue]>, lock: bool) -> Vec<u8> {
+    let entry = |kind: &[u8], data: &[u8]| [kind, &[0], &u32::try_from(data.len()).unwrap_or(0).to_be_bytes(), data].concat();
     let mut plain = vec![1, 1];
-    plain.extend(entry("COLOR", &[0, 0xFF, 0xFF, 0xFF]));
-    for cue in cues {
+    if !present.iter().any(|(kind, _)| kind == b"COLOR") { plain.extend(entry(b"COLOR", &[0, 0xFF, 0xFF, 0xFF])); }
+    let (mut color, mut after, mut locked) = (Vec::new(), Vec::new(), vec![0]);
+    for (kind, data) in present {
+        match kind.as_slice() {
+            BPM_LOCK => locked = data,
+            b"CUE" | b"LOOP" if cues.is_some() => {}
+            b"COLOR" => color.extend(entry(&kind, &data)),
+            _ => after.extend(entry(&kind, &data)),
+        }
+    }
+    plain.extend(color);
+    for cue in cues.unwrap_or_default() {
         let start = [&[0, cue.index][..], &cue.start_ms.to_be_bytes()].concat();
         let rest = [&[0][..], &cue.rgb, &[0, 0], cue.name.as_bytes(), &[0]].concat();
         plain.extend(match cue.end_ms {
-            None => entry("CUE", &[start, rest].concat()),
-            Some(end) => entry("LOOP", &[&start[..], &end.to_be_bytes(), &[0xFF; 4], &rest].concat()),
+            None => entry(b"CUE", &[start, rest].concat()),
+            Some(end) => entry(b"LOOP", &[&start[..], &end.to_be_bytes(), &[0xFF; 4], &rest].concat()),
         });
     }
-    // Unlocked, as every file seen is.
-    plain.extend(entry("BPMLOCK", &[0]));
+    plain.extend(after);
+    plain.extend(entry(BPM_LOCK, if lock { &[1] } else { &locked }));
     plain.push(0);
     let mut content = [&[1, 1][..], &lines(&plain)].concat();
     content.resize(content.len().max(MARKERS_LENGTH - 1) + 1, 0);
@@ -263,7 +284,7 @@ mod tests {
     }
 
     fn written_out(beats: &[Beat]) -> Vec<Beat> {
-        Tags { grid: grid_of(beats), duration_ms: beats.last().unwrap().ms + 10, cues: vec![] }.beats()
+        Tags { grid: grid_of(beats), duration_ms: beats.last().unwrap().ms + 10, cues: vec![], locked: false }.beats()
     }
 
     fn assert_near(a: &[Beat], b: &[Beat]) {
@@ -312,6 +333,20 @@ mod tests {
         // Again, and only what was asked for changes.
         assert_eq!(flac_with(&new, &[("SERATO_BEATGRID", "new".into())]).unwrap(), new);
         for cut in 0..file.len() - 7 { assert_eq!(flac_with(&file[..cut], &[]), None, "{cut}"); }
+    }
+
+    #[test]
+    fn a_rewritten_cue_tag_keeps_what_is_not_ours() {
+        let cue = |index| Cue { index, start_ms: 5, end_ms: None, rgb: [0xCC, 0, 0], name: "x".into() };
+        let present = |lock: u8| vec![(b"COLOR".to_vec(), vec![0, 1, 2, 3]), (b"CUE".to_vec(), vec![0; 13]), (b"FLIP".to_vec(), vec![7; 9]), (BPM_LOCK.to_vec(), vec![lock])];
+        let kinds = |content: &[u8]| tags::entries(content).into_iter().map(|(kind, data)| (String::from_utf8(kind).unwrap(), data)).collect::<Vec<_>>();
+        let new = kinds(&markers(present(0), Some(&[cue(1), cue(2)]), true));
+        assert_eq!(new.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["COLOR", "CUE", "CUE", "FLIP", "BPMLOCK"]);
+        assert_eq!((&new[0].1, &new[3].1, &new[4].1), (&vec![0, 1, 2, 3], &vec![7; 9], &vec![1]));
+        // Only locking keeps its cues; only cues keeps its lock.
+        assert_eq!(kinds(&markers(present(0), None, true)).iter().filter(|(kind, _)| kind == "CUE").count(), 1);
+        assert_eq!(kinds(&markers(present(1), Some(&[]), false)).last().unwrap().1, [1]);
+        assert_eq!(kinds(&markers(Vec::new(), None, true)).len(), 2);
     }
 
     #[test]
